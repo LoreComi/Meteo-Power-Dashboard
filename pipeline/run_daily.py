@@ -16,6 +16,9 @@ Steps, each isolated so one failure does not stop the others:
  11. wr-ecens    EC-ENS members projected onto the 7 European weather regimes to {schema}.wr_forecast_members_ecens
  12. load        Energy Quantified actual power demand and temperature per country, and the latest temperature / load
                  forecast, to {schema}.power_load_daily / power_load_fcst (the Power Demand section)
+ 14. hist-extra  Volue (wapi) daily actual + normal of wind, solar and precipitation energy from 2013 for the countries / years the
+                 silver tables lack (RO BG GR; AT CH ES PT CZ HU SK … before 2017-2023) to {schema}.hist_extra_daily — the
+                 Historical section, merged into hist_daily by power_desk_refresh.py cell 5
  13. fcst-extra  Volue (wapi) forecasts and normals the silver tables lack (AT, CH; national precipitation energy of
                  NO SE ES IT PT; temperature normals of CZ ES PT SK SI HR NO SE DK) to {schema}.fcst_extra_daily /
                  fcst_extra_normals — the Forecast section, merged into fcst_daily by power_desk_refresh.py cell 2
@@ -35,6 +38,8 @@ Steps, each isolated so one failure does not stop the others:
     python run_daily.py --only indices       the Teleconnections tab's indices (after refreshing the CSV)
     python run_daily.py --only z500 --only eq-members --only wr-ecens   the Scenarios / Weather Regimes inputs (run_scenarios.bat, twice a day)
     python run_daily.py --only load          the Power Demand section's feed (--backfill reloads the history since 2015)
+    python run_daily.py --only hist-extra    the Historical section's wind / solar / precipitation-energy history the silver tables lack
+                                             (a series not loaded yet is read in full from 2013 by itself; --backfill reloads all)
     python run_daily.py --only fcst-extra    the Forecast section's extra countries / normals (--backfill: the last 7 issue days)
     python run_daily.py --only google        Google WeatherNext (needs zarr + obstore and a Google login; see google_weathernext.py)
 
@@ -57,7 +62,7 @@ from pipeline_config import load_settings, setup_logging  # noqa: E402
 
 log = logging.getLogger("pipeline")
 STEPS = ["swe-model", "swe", "rivers", "morning", "volue", "hydro-prod", "reservoir", "official", "indices", "z500", "eq-members",
-         "wr-ecens", "load", "fcst-extra", "google"]
+         "wr-ecens", "load", "fcst-extra", "hist-extra", "google"]
 UPLOAD_STEPS = [s for s in STEPS if s != "swe-model"]
 # Not part of the plain "everything" run: google needs zarr + obstore and a Google login on the machine
 # (google_weathernext.py), so it runs where it is asked for with --only google.
@@ -111,6 +116,7 @@ def main(argv=None) -> int:
     ap.add_argument("--skip-wr-ecens", action="store_true")
     ap.add_argument("--skip-load", action="store_true")
     ap.add_argument("--skip-fcst-extra", action="store_true")
+    ap.add_argument("--skip-hist-extra", action="store_true")
     ap.add_argument("--backfill", action="store_true", help="full history instead of the incremental window")
     ap.add_argument("--dry-run", action="store_true", help="do not touch Databricks; write frames to pipeline/out/")
     ap.add_argument("--no-heightbands", action="store_true", help="skip the per-catchment height-band rows")
@@ -125,7 +131,7 @@ def main(argv=None) -> int:
     steps = list(a.only) if a.only else [s for s, skip in zip(STEPS, [a.skip_swe_model, a.skip_swe, a.skip_rivers, a.skip_morning,
                                                                       a.skip_volue, a.skip_hydro_prod, a.skip_reservoir, a.skip_official, a.skip_indices,
                                                                       a.skip_z500, a.skip_eq_members, a.skip_wr_ecens, a.skip_load,
-                                                                      a.skip_fcst_extra])
+                                                                      a.skip_fcst_extra, a.skip_hist_extra])
                                         if not skip and s not in ONLY_ON_REQUEST]
     results: dict[str, str] = {}
     writer = None
@@ -223,6 +229,13 @@ def main(argv=None) -> int:
             except Exception as e:
                 log.exception("fcst-extra failed")
                 results["fcst-extra"] = f"FAILED: {str(e)[:200]}"
+        if "hist-extra" in steps:
+            try:
+                import volue_hist_extra
+                results["hist-extra"] = f"ok {volue_hist_extra.run(settings, writer, backfill=a.backfill)}"
+            except Exception as e:
+                log.exception("hist-extra failed")
+                results["hist-extra"] = f"FAILED: {str(e)[:200]}"
         if "load" in steps:
             try:
                 import eq_load

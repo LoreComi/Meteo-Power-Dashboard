@@ -1207,6 +1207,38 @@ def load_hist_years(metric: str, source: str | None = None) -> list[int]:
     return [int(y) for y in pd.to_numeric(df["year"], errors="coerce").dropna()] if not df.empty else []
 
 
+@st.cache_data(ttl=3600, max_entries=16, show_spinner=False)
+def load_hist_coverage(metric: str, source: str | None = None) -> pd.DataFrame:
+    """Per country that has rows for `metric` / `source`: first_day, last_day, n_days — what the
+    History tab offers, and from when."""
+    p = {"metric": metric}
+    df = run_query(f"SELECT area, MIN(day) AS first_day, MAX(day) AS last_day, COUNT(*) AS n_days "
+                   f"FROM {SBX_SCHEMA}.hist_daily WHERE metric = :metric {_hist_where(source, p)} "
+                   f"GROUP BY area ORDER BY area", p)
+    if df.empty:
+        return df
+    df = _dt(df, ["first_day", "last_day"])
+    return _num(df, ["n_days"])
+
+
+@st.cache_data(ttl=3600, max_entries=16, show_spinner=False)
+def load_hist_fallback(metric: str, areas: tuple[str, ...], source: str | None = None) -> pd.DataFrame:
+    """Countries whose normal is a stand-in on some days (area, first_day, last_day): no dated normal for
+    those days, so it is the day-of-year mean of the years that have one — for Volue wind / solar mostly
+    everything before 2020, when the fleet was smaller. Empty when the sandbox predates the
+    `normal_fallback` column (the notebook's cell 5 adds it) or when no day is affected."""
+    if not areas:
+        return pd.DataFrame()
+    p = {"metric": metric}
+    try:
+        df = run_query(f"SELECT area, MIN(day) AS first_day, MAX(day) AS last_day FROM {SBX_SCHEMA}.hist_daily "
+                       f"WHERE metric = :metric AND area IN ({_in('area', areas, p)}) AND normal_fallback "
+                       f"{_hist_where(source, p)} GROUP BY area ORDER BY area", p)
+    except Exception:
+        return pd.DataFrame()
+    return _dt(df, ["first_day", "last_day"]) if not df.empty else df
+
+
 @st.cache_data(ttl=3600, max_entries=32, show_spinner=False)
 def load_hist_daily(metric: str, areas: tuple[str, ...], years: tuple[int, ...],
                     months: tuple[int, ...], source: str | None = None) -> pd.DataFrame:

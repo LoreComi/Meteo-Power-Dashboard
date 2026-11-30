@@ -138,6 +138,9 @@ AREAS: dict[str, str] = {
     "PT": "Portugal", "SI": "Slovenia", "SK": "Slovakia", "HR": "Croatia",
     "EE": "Estonia", "LV": "Latvia", "LT": "Lithuania", "AT": "Austria", "CH": "Switzerland",
 }
+# The Historical section also has Romania, Bulgaria and Greece (Volue history from 2013, via pipeline/volue_hist_extra.py)
+# — countries the forecast tabs have no rows for, so they are not in AREAS (which feeds every picker there).
+HIST_AREAS: dict[str, str] = {**AREAS, "RO": "Romania", "BG": "Bulgaria", "GR": "Greece"}
 DEFAULT_AREAS = ["DE", "FR", "IT", "ES", "UK", "NL"]
 # The Forecast → Values tab (the anomaly heatmap and the fan charts) opens on these
 ANOMALY_VIEW_DEFAULT_AREAS = ["DE", "FR", "IT"]
@@ -1260,4 +1263,4 @@ DEEP_DIVE_HYDRO_WINDOW_DAYS = HYDRO_PROD_WINDOW_DAYS
 
 
 def area_label(code: str) -> str:
-    return AREAS.get(code, code)
+    return HIST_AREAS.get(code, code)

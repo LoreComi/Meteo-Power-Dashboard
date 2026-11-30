@@ -14,7 +14,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import plotly.express as px
 
-from _config import AREAS, MONTH_NAMES, SPREAD_RATIO_HIGH, SPREAD_RATIO_LOW, WR_COLORS
+from _config import AREAS, HIST_AREAS, MONTH_NAMES, SPREAD_RATIO_HIGH, SPREAD_RATIO_LOW, WR_COLORS
 from _style import (
     PLOTLY_LAYOUT, INK_PRIMARY, INK_SECONDARY, INK_MUTED, BASELINE, GRIDLINE,
     CATEGORICAL, PROVIDER_COLORS, SCENARIO_COLORS, ENS_FAN_ALPHA, SEQ_BLUE,
@@ -26,7 +26,7 @@ from _style import (
 from _config import MAP_EUROPE_BBOX, HYDRO_MAP_EXTENT
 from _hydro_quantify import year_label
 
-AREA_COLORS: dict[str, str] = {code: CATEGORICAL[i % len(CATEGORICAL)] for i, code in enumerate(AREAS)}
+AREA_COLORS: dict[str, str] = {code: CATEGORICAL[i % len(CATEGORICAL)] for i, code in enumerate(HIST_AREAS)}
 RUN_OPACITY = {1: 1.0, 2: 0.55, 3: 0.4, 4: 0.3, 5: 0.22, 6: 0.16}
 DIVERGING_SCALE = [[0.0, DIV_NEG], [0.5, DIV_MID], [1.0, DIV_POS]]
 
@@ -38,7 +38,7 @@ def _base_fig(title: str = "", height: int = 400) -> go.Figure:
 
 
 def _area_name(code: str) -> str:
-    return AREAS.get(code, code)
+    return HIST_AREAS.get(code, code)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -111,7 +111,7 @@ def make_anomaly_heatmap(df: pd.DataFrame, value_col: str = "anomaly", unit: str
     if df.empty:
         return _base_fig(title, height=300)
     piv = df.pivot_table(index="area", columns="day", values=value_col, aggfunc="mean")
-    piv = piv.reindex([a for a in AREAS if a in piv.index])
+    piv = piv.reindex([a for a in HIST_AREAS if a in piv.index])
     z = piv.values.astype(float)
     lim = float(np.nanmax(np.abs(z))) if np.isfinite(z).any() else 1.0
     lim = max(lim, 0.1)
@@ -284,7 +284,7 @@ def make_spread_ratio_heatmap(ratio: pd.DataFrame, title: str = "Spread ratio: t
     if ratio.empty:
         return _base_fig(title, height=300)
     piv = ratio.pivot_table(index="area", columns="lead_day", values="ratio", aggfunc="mean")
-    piv = piv.reindex([a for a in AREAS if a in piv.index])
+    piv = piv.reindex([a for a in HIST_AREAS if a in piv.index])
     fig = go.Figure(go.Heatmap(
         z=piv.values, x=piv.columns, y=[_area_name(a) for a in piv.index],
         colorscale=[[0.0, DIV_NEG], [0.5, DIV_MID], [1.0, DIV_POS]], zmid=1.0, zmin=0.4, zmax=1.6,
@@ -540,66 +540,119 @@ def make_silhouette_chart(sil_by_k: dict[int, float], chosen_k: int) -> go.Figur
 # HISTORICAL
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _decimals(vals: np.ndarray) -> int:
+    """Decimals for a heatmap's cell text: enough to tell the cells apart, no more."""
+    v = np.abs(vals[np.isfinite(vals)])
+    top = float(v.max()) if v.size else 1.0
+    return 0 if top >= 100 else 1 if top >= 10 else 2 if top >= 1 else 3
+
+
+# one hue, light enough for dark cell text — the cells carry their number
+ACTUAL_SCALE = [[0.0, "#f4f8fd"], [0.5, "#bcd7f7"], [1.0, "#5598e7"]]
+
+
 def make_year_month_heatmap(monthly: pd.DataFrame, area: str, unit: str, value_col: str = "anomaly",
-                            title: str | None = None) -> go.Figure:
-    """Year × month anomaly heatmap for one country."""
+                            title: str | None = None, mode: str = "anomaly",
+                            warm_is_positive: bool | None = None) -> go.Figure:
+    """Year × month heatmap for one country.
+
+    mode "anomaly": `value_col` on the diverging scale, zero in the middle. warm_is_positive False
+    (wind, solar, precipitation: more is more supply) turns the colours round, blue = above normal,
+    as everywhere else in the app; None keeps the temperature-style colouring (red = above).
+    mode "actual": the monthly mean actual (`value_col`) on one hue, and the normal — its mean over
+    the years — as the last row, so each cell can be read against it.
+    """
+    name = _area_name(area)
     m = monthly[monthly["area"] == area]
-    title = title or f"{_area_name(area)} — monthly anomaly vs normal"
+    if title is None:
+        title = (f"{name} — monthly anomaly vs normal" if mode == "anomaly"
+                 else f"{name} — monthly mean, normal in the last row")
     if m.empty:
         return _base_fig(title, height=300)
     piv = m.pivot_table(index="year", columns="month", values=value_col, aggfunc="mean").reindex(columns=range(1, 13))
+    labels = [str(int(y)) for y in piv.index]
     z = piv.values.astype(float)
-    lim = max(float(np.nanmax(np.abs(z[np.isfinite(z)]))) if np.isfinite(z).any() else 1.0, 0.1)
+    if mode == "actual":
+        if "normal" in m.columns:
+            nrm = m.groupby("month")["normal"].mean().reindex(range(1, 13)).values.astype(float)
+            z = np.vstack([z, nrm])
+            labels = labels + ["normal"]
+        finite = z[np.isfinite(z)]
+        zmin, zmax = (float(finite.min()), float(finite.max())) if finite.size else (0.0, 1.0)
+        scale, zmid, hover = ACTUAL_SCALE, None, "%{y} %{x}<br>%{z:.3f} " + unit + "<extra></extra>"
+    else:
+        lim = max(float(np.nanmax(np.abs(z[np.isfinite(z)]))) if np.isfinite(z).any() else 1.0, 0.1)
+        zmin, zmax, zmid = -lim, lim, 0
+        scale = DIVERGING_SCALE if warm_is_positive in (None, True) else [[0.0, DIV_POS], [0.5, DIV_MID], [1.0, DIV_NEG]]
+        hover = "%{y} %{x}<br>%{z:+.2f} " + unit + "<extra></extra>"
+    d, sign = _decimals(z), ("+" if mode != "actual" else "")
+    text = [[("" if not np.isfinite(v) else f"{v:{sign}.{d}f}") for v in row] for row in z]
     fig = go.Figure(go.Heatmap(
-        z=z, x=MONTH_NAMES, y=[str(int(y)) for y in piv.index],
-        colorscale=DIVERGING_SCALE, zmid=0, zmin=-lim, zmax=lim,
-        text=[[("" if not np.isfinite(v) else f"{v:+.1f}") for v in row] for row in z], texttemplate="%{text}",
-        textfont=dict(size=10, color=INK_PRIMARY),
-        colorbar=dict(title=unit, thickness=12), xgap=2, ygap=2,
-        hovertemplate="%{y} %{x}<br>%{z:+.2f} " + unit + "<extra></extra>",
+        z=z, x=MONTH_NAMES, y=labels, colorscale=scale, zmid=zmid, zmin=zmin, zmax=zmax,
+        text=text, texttemplate="%{text}", textfont=dict(size=10, color=INK_PRIMARY),
+        colorbar=dict(title=unit, thickness=12), xgap=2, ygap=2, hovertemplate=hover,
     ))
     fig.update_layout(**PLOTLY_LAYOUT, title=dict(text=title, font=dict(size=14)),
-                      height=max(280, 60 + 26 * len(piv.index)))
+                      height=max(280, 70 + 24 * len(labels)))
     fig.update_layout(hovermode="closest")
-    fig.update_yaxes(autorange="reversed")
+    # every year gets its label (the axis skips alternate rows when they are close)
+    fig.update_yaxes(type="category", categoryorder="array", categoryarray=labels, autorange="reversed",
+                     tickmode="linear", dtick=1)
     return fig
 
 
-def make_period_bars(agg: pd.DataFrame, unit: str, title: str, x_col: str, value_col: str = "anomaly",
-                     warm_is_positive: bool = True) -> go.Figure:
-    """Grouped bars: one group per period (month or week), one bar per country; color by country."""
-    fig = _base_fig(title, height=380)
-    if agg.empty:
-        return fig
-    key = "sort" if "sort" in agg.columns else x_col      # the real date key, never the label text ("2024-Apr" < "2024-Feb")
-    for a, g in agg.groupby("area"):
-        g = g.sort_values(key)
-        fig.add_trace(go.Bar(x=g[x_col].astype(str), y=g[value_col], name=_area_name(a),
-                             marker_color=AREA_COLORS.get(a, INK_MUTED), marker_line_width=0,
-                             hovertemplate=f"{_area_name(a)} · %{{x}}<br>%{{y:+.2f}} {unit}<extra></extra>"))
-    fig.add_hline(y=0, line_color=BASELINE, line_width=1.2)
-    fig.update_layout(barmode="group", bargap=0.18, bargroupgap=0.06, hovermode="closest")
-    fig.update_xaxes(type="category", categoryorder="array", categoryarray=_chronological(agg, x_col))
-    fig.update_yaxes(title_text=f"anomaly ({unit})")
-    return fig
+def make_period_panels(agg: pd.DataFrame, unit: str, title: str, x_col: str, value_col: str, view: str,
+                       warm_is_positive: bool = True) -> go.Figure:
+    """One panel per country on a shared time axis — each country reads on its own scale.
 
-
-def make_period_lines(agg: pd.DataFrame, unit: str, title: str, x_col: str, value_col: str) -> go.Figure:
-    """Actual and normal per period for each country (solid actual, dashed normal, same hue)."""
-    fig = _base_fig(title, height=380)
+    view "anomaly": bars of `value_col` from zero, coloured by sign on the app's diverging pair
+    (blue = above normal for wind, solar and precipitation, red = above for temperature).
+    view "actual": the actual as a line with the normal dashed beneath it.
+    """
+    from plotly.subplots import make_subplots
     if agg.empty:
-        return fig
+        return _base_fig(title, height=300)
+    present = set(agg["area"])
+    areas = [a for a in HIST_AREAS if a in present] + sorted(present - set(HIST_AREAS))
+    n = len(areas)
+    labels = _chronological(agg, x_col)
+    step = max(1, int(np.ceil(len(labels) / 14)))
     key = "sort" if "sort" in agg.columns else x_col
-    for a, g in agg.groupby("area"):
-        g = g.sort_values(key)
-        col = AREA_COLORS.get(a, INK_MUTED)
-        fig.add_trace(go.Scatter(x=g[x_col], y=g[value_col], mode="lines+markers", name=_area_name(a),
-                                 line=dict(color=col, width=2), marker=dict(size=5)))
-        if "normal" in g.columns:
-            fig.add_trace(go.Scatter(x=g[x_col], y=g["normal"], mode="lines", name=f"{_area_name(a)} normal",
-                                     line=dict(color=col, width=1.2, dash="dash"), showlegend=False, opacity=0.7))
-    fig.update_xaxes(type="category", categoryorder="array", categoryarray=_chronological(agg, x_col))
-    fig.update_yaxes(title_text=unit)
+    fig = make_subplots(rows=n, cols=1, shared_xaxes=True, vertical_spacing=0 if n == 1 else min(0.07, 0.6 / (n - 1)))
+    up, down = (DIV_POS, DIV_NEG) if warm_is_positive else (DIV_NEG, DIV_POS)
+    for i, a in enumerate(areas, 1):
+        g = agg[agg["area"] == a].sort_values(key)
+        x = g[x_col].astype(str)
+        if view == "anomaly":
+            y = g[value_col]
+            fig.add_trace(go.Bar(x=x, y=y, marker_color=[up if v > 0 else down for v in y], marker_line_width=0,
+                                 showlegend=False,
+                                 hovertemplate=f"{_area_name(a)} · %{{x}}<br>%{{y:+.2f}} {unit}<extra></extra>"), row=i, col=1)
+            fig.add_hline(y=0, line_color=BASELINE, line_width=1, row=i, col=1)
+        else:
+            fig.add_trace(go.Scatter(x=x, y=g[value_col], mode="lines+markers", name="actual", showlegend=i == 1,
+                                     line=dict(color=CAT_BLUE, width=2), marker=dict(size=4),
+                                     hovertemplate=f"{_area_name(a)} · %{{x}}<br>actual %{{y:.2f}} {unit}<extra></extra>"),
+                          row=i, col=1)
+            if "normal" in g.columns:
+                fig.add_trace(go.Scatter(x=x, y=g["normal"], mode="lines", name="normal", showlegend=i == 1,
+                                         line=dict(color=INK_MUTED, width=1.4, dash="dash"),
+                                         hovertemplate=f"{_area_name(a)} · %{{x}}<br>normal %{{y:.2f}} {unit}<extra></extra>"),
+                              row=i, col=1)
+        ax = "" if i == 1 else str(i)
+        fig.add_annotation(text=f"<b>{_area_name(a)}</b>", xref=f"x{ax} domain", yref=f"y{ax} domain", x=0.0, y=1.0,
+                           xanchor="left", yanchor="bottom", showarrow=False, font=dict(size=12, color=INK_PRIMARY))
+    fig.update_layout(**{k: v for k, v in PLOTLY_LAYOUT.items() if k not in ("xaxis", "yaxis", "margin", "legend", "hovermode")},
+                      title=dict(text=title, font=dict(size=14)), height=max(300, 100 + 130 * n),
+                      margin=dict(l=55, r=20, t=50, b=60), hovermode="closest",
+                      legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1, bgcolor="rgba(0,0,0,0)"))
+    fig.update_xaxes(type="category", categoryorder="array", categoryarray=labels, gridcolor=GRIDLINE, linecolor=GRIDLINE)
+    fig.update_xaxes(tickmode="array", tickvals=labels[::step], tickangle=-45, tickfont=dict(color=INK_MUTED, size=11),
+                     row=n, col=1)
+    fig.update_yaxes(gridcolor=GRIDLINE, zerolinecolor=BASELINE, linecolor=GRIDLINE,
+                     tickfont=dict(color=INK_MUTED, size=10), title_text=None)
+    if view == "anomaly":
+        fig.update_yaxes(ticksuffix=" %" if unit == "%" else "")
     return fig
 
 

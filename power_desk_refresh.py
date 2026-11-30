@@ -710,16 +710,50 @@ else:
 #
 # The two must not be averaged together in the app (different normals, different
 # grids); _data.hist_source_filter picks one per metric.
+#
+# The silver copy of Volue starts late for many countries (wind / solar 2017 for AT BE DE FR NL, 2020 CH,
+# 2021 CZ EE HU LT PL SK, 2023 ES PT), has no precipitation energy beyond DE FI FR PL and lacks
+# Romania / Bulgaria / Greece for wind and solar. pipeline/volue_hist_extra.py reads those from wapi
+# (from 2013) into {SBX}.hist_extra_daily, raw Volue units, the same daily CET average and the same
+# 'AF' / 'N' data types. For every (metric, area) series it holds, the API rows REPLACE silver's
+# altogether rather than filling its gaps: silver is a copy taken at load time and the actuals are
+# revised afterwards (Austria's June-2025 solar: 1.2 GW in silver, 2.0 GW in Volue today), so silver
+# days next to API days would put a step in the series where they meet. Series the API table does not
+# hold (and every series while the table is missing) stay on silver.
+HIST_AREAS = AREAS + ["RO", "BG", "GR"]          # the forecast tabs have no rows for these three, the history has
+HIST_AREA_SQL = ",".join(f"'{a}'" for a in HIST_AREAS)
+HIST_EXTRA = f"{SBX}.hist_extra_daily"
+try:
+    spark.table(HIST_EXTRA).limit(1).collect()
+    HAS_HIST_EXTRA = True
+except Exception as _e:
+    HAS_HIST_EXTRA = False
+    print(f"{HIST_EXTRA} not readable ({str(_e)[:80]}) — hist_daily gets the silver history only; "
+          "run pipeline/run_daily.py --only hist-extra for the full Volue history")
 hist_blocks = []
 for name, (cat, fcst_tbl, hist_tbl, scale) in METRICS.items():
     hist_blocks.append(f"""
     SELECT '{name}' AS metric, area, {CET_DAY} AS day, data_type, AVG(value) * {scale} AS value
     FROM {VOLUE}.{hist_tbl}
     WHERE array_contains(categories, '{cat}') AND data_type IN ('AF', 'N')
-      AND area IN ({AREA_SQL})
+      AND area IN ({HIST_AREA_SQL})
       AND delivery_start >= '2013-01-01' AND delivery_start < current_date()
     GROUP BY area, {CET_DAY}, data_type
     """)
+_hist_scale = "CASE e.metric " + " ".join(f"WHEN '{n}' THEN {m[3]}" for n, m in METRICS.items()) + " END"
+hist_extra_cte = f""",
+extra_raw AS (
+  SELECT e.metric, e.area, e.day, e.data_type, e.value * {_hist_scale} AS value
+  FROM {HIST_EXTRA} e
+  WHERE e.area IN ({HIST_AREA_SQL}) AND e.day >= DATE'2013-01-01' AND e.day < current_date()
+),
+raw AS (
+  SELECT s.* FROM raw_silver s
+  LEFT ANTI JOIN (SELECT DISTINCT metric, area FROM extra_raw) x ON x.metric = s.metric AND x.area = s.area
+  UNION ALL
+  SELECT * FROM extra_raw
+)""" if HAS_HIST_EXTRA else \
+    ",\nraw AS (SELECT * FROM raw_silver)"
 
 # The Meteomatics block. CM (cell 1a) is the same population-weighted reduction
 # the forecast means use; with the weights missing it degrades to the bounding-
@@ -732,7 +766,8 @@ mm_hist_sql = f"""
            CAST(t.delivery_start AS DATE) AS day,
            SUM(t.value * {_w}) / SUM({_w})                                   AS actual,
            SUM(t.normal * {_w}) / SUM({_w})                                  AS normal,
-           SUM(COALESCE(t.anomaly, t.value - t.normal) * {_w}) / SUM({_w})   AS anomaly
+           SUM(COALESCE(t.anomaly, t.value - t.normal) * {_w}) / SUM({_w})   AS anomaly,
+           FALSE                                                             AS normal_fallback
     FROM {GOLD}.{HIST_MM_TABLE} t {CM['join']}
     WHERE t.curve_name = '{HIST_MM_CURVE}' AND {GOLD_BBOX}
       AND t.delivery_start >= '{HIST_MM_START_YEAR}-01-01' AND t.delivery_start < current_date()
@@ -751,12 +786,12 @@ except Exception as _e:
     print(f"!! {GOLD}.{HIST_MM_TABLE} not readable ({str(_e)[:160]}) — hist_daily gets Volue rows only; "
           "run the notebook as a user with dna_prod_gold access for the Meteomatics temperature history")
 
-mm_union = f"UNION ALL SELECT source, metric, area, day, actual, normal, anomaly FROM meteomatics" if GOLD_OK else ""
+mm_union = f"UNION ALL SELECT source, metric, area, day, actual, normal, anomaly, normal_fallback FROM meteomatics" if GOLD_OK else ""
 mm_cte = f", meteomatics AS (SELECT * FROM ({mm_hist_sql}) WHERE area IS NOT NULL)" if GOLD_OK else ""
 
 spark.sql(f"""
 CREATE OR REPLACE TABLE {SBX}.hist_daily AS
-WITH raw AS ({" UNION ALL ".join(hist_blocks)}),
+WITH raw_silver AS ({" UNION ALL ".join(hist_blocks)}){hist_extra_cte},
 pivoted AS (
   SELECT metric, area, day,
          MAX(CASE WHEN data_type = 'AF' THEN value END) AS actual,
@@ -770,21 +805,25 @@ doy_normal AS (
   FROM pivoted WHERE normal_dated IS NOT NULL GROUP BY metric, area, DAYOFYEAR(day)
 ),
 volue AS (
+  -- normal_fallback: no dated normal for the day, the day-of-year mean of the years that have one stands in.
+  -- Volue's wind / solar normals for most countries only begin in 2020 (and are the fleet of those years), so
+  -- before that the "anomaly" is partly the fleet's growth — the app says so where this is set.
   SELECT 'Volue' AS source, p.metric, p.area, p.day, p.actual,
          COALESCE(p.normal_dated, d.normal_doy) AS normal,
-         p.actual - COALESCE(p.normal_dated, d.normal_doy) AS anomaly
+         p.actual - COALESCE(p.normal_dated, d.normal_doy) AS anomaly,
+         p.normal_dated IS NULL AS normal_fallback
   FROM pivoted p LEFT JOIN doy_normal d ON d.metric = p.metric AND d.area = p.area AND d.doy = DAYOFYEAR(p.day)
   WHERE p.actual IS NOT NULL
 ){mm_cte},
 all_rows AS (
-  SELECT source, metric, area, day, actual, normal, anomaly FROM volue
+  SELECT source, metric, area, day, actual, normal, anomaly, normal_fallback FROM volue
   {mm_union}
 )
 SELECT source, metric, area, day, YEAR(day) AS year, MONTH(day) AS month,
        WEEKOFYEAR(day) AS iso_week, DATE_TRUNC('week', day) AS week_start,
        actual, normal, anomaly,
        CASE WHEN normal IS NOT NULL AND normal != 0 THEN (actual / normal - 1) * 100 END AS anomaly_pct,
-       current_timestamp() AS snapshot_ts
+       normal_fallback, current_timestamp() AS snapshot_ts
 FROM all_rows
 """)
 count("hist_daily")
@@ -910,7 +949,7 @@ try:
            WEEKOFYEAR(b.day) AS iso_week, DATE_TRUNC('week', b.day) AS week_start,
            b.actual, s.normal, b.actual - s.normal AS anomaly,
            CASE WHEN s.normal != 0 THEN (b.actual / s.normal - 1) * 100 END AS anomaly_pct,
-           current_timestamp() AS snapshot_ts
+           FALSE AS normal_fallback, current_timestamp() AS snapshot_ts
     FROM base b JOIN smooth s ON s.metric = b.metric AND s.area = b.area AND s.doy = DAYOFYEAR(b.day)
     """
     spark.sql(f"DELETE FROM {SBX}.hist_daily WHERE source = 'Reanalysis'")

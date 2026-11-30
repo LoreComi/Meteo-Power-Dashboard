@@ -1,12 +1,14 @@
 """Section 2 — Historical & Analysis.
 
-Tab 1  History by country: monthly or weekly values, any combination of years
-       and months, shown as anomaly vs normal (default) or actual vs normal,
-       plus a full year × month anomaly heatmap per country. Temperature is the
+Tab 1  History by country: monthly, weekly or yearly values, any combination of years
+       and months, one panel per country, shown as anomaly vs normal (default) or actual
+       vs normal; below, a full year × month map per country that follows the same switch
+       (anomaly, or the monthly mean with the normal as its last row). Temperature is the
        Meteomatics / ERA5 gold climatology reduced to population-weighted
        country means (hist_daily, source 'Meteomatics' — the same rows as the
        Anomaly Maps tab); wind, solar and precipitation energy are Volue
-       actuals vs the Volue normal (source 'Volue').
+       actuals vs the Volue normal (source 'Volue'), from 2013 for every country the
+       Volue API has: pipeline/volue_hist_extra.py tops the Databricks copy up where that starts late.
 Tab 2  Anomaly Maps: gridded ERA5 anomalies from the gold layer (via anomaly_map).
 Tab 3  Teleconnections (_teleconnections.py): the weather indices against temperature,
        wind, solar and precipitation energy by country — correlations, anomalies by index
@@ -23,19 +25,20 @@ import pandas as pd
 import streamlit as st
 
 from _config import (
-    AREAS, DEFAULT_AREAS, METRICS, DEFAULT_METRIC, MONTH_NAMES,
+    HIST_AREAS, DEFAULT_AREAS, METRICS, DEFAULT_METRIC, MONTH_NAMES,
     SBX_SCHEMA, area_label, MAP_METRICS, HIST_SOURCE_NOTES, HIST_DEFAULT_SOURCE,
 )
 from _data import (
-    load_hist_years, load_hist_daily, load_hist_monthly_all, load_anomaly_map,
+    load_hist_years, load_hist_coverage, load_hist_fallback, load_hist_daily, load_hist_monthly_all, load_anomaly_map,
     resolve_hist_source, hist_source_options,
 )
 from _charts import (
-    make_year_month_heatmap, make_period_bars, make_period_lines, make_anomaly_heatmap,
+    make_year_month_heatmap, make_period_panels, make_anomaly_heatmap,
     make_geo_anomaly_map,
 )
 from _teleconnections import render_teleconnections
-from _ui import anomaly_kpi, kpi_row, status_banner, view_switch
+from _style import PAGE_CSS
+from _ui import anomaly_kpi, kpi_row, status_banner, view_switch, keyed, sec_header
 
 
 def _aggregate(df: pd.DataFrame, granularity: str) -> pd.DataFrame:
@@ -66,41 +69,58 @@ def _aggregate(df: pd.DataFrame, granularity: str) -> pd.DataFrame:
 # TAB 1 — HISTORY
 # ══════════════════════════════════════════════════════════════════════════════
 
+_METRIC_ICON = {"Temperature": "tt", "Wind": "wnd", "Solar": "spv", "Precipitation energy": "rre"}
+_SOURCE_LABEL = {"Volue": "Volue actuals (2013+)", "Reanalysis": "Meteologica reanalysis (1979+)"}
+
+
+def _keep(key: str, options: list, default: list) -> None:
+    """Make the widget `key`'s remembered selection valid for `options` (a metric or source that
+    does not have a remembered country / year drops it) — must run before the widget is drawn."""
+    kept = [v for v in st.session_state.get(key, default) if v in options]
+    st.session_state[key] = kept or default
+
+
 def _render_history():
-    c1, c2 = st.columns([1.2, 4])
-    with c1:
-        metric = st.selectbox("Metric", list(METRICS.keys()), index=list(METRICS).index(DEFAULT_METRIC), key="h_metric")
-    with c2:
-        areas = st.multiselect("Countries", list(AREAS.keys()), DEFAULT_AREAS, format_func=area_label, key="h_areas")
-    # Temperature reads the Meteomatics / ERA5 rows of hist_daily, the other
-    # metrics Volue's; an older sandbox (no `source` column) or a notebook run
-    # without gold access falls back and says so.
-    opts = hist_source_options(metric)
-    choice = st.radio("Source", opts, horizontal=True, key=f"h_src_{metric}",
-                      format_func=lambda s: {"Volue": "Volue actuals (2013+)", "Reanalysis": "Meteologica reanalysis (1979+)"}.get(s, s)
-                      ) if len(opts) > 1 else None
-    source, note = resolve_hist_source(metric, choice)
+    st.markdown(PAGE_CSS, unsafe_allow_html=True)
+    # --- controls, in one card: what · where · how to draw it ---
+    with keyed("tb_hist"):
+        c1, c2, c3, c4 = st.columns([1.3, 2.2, 1.9, 1.6])
+        with c1:
+            metric = st.selectbox("Metric", list(METRICS.keys()), index=list(METRICS).index(DEFAULT_METRIC), key="h_metric")
+        # Temperature reads the Meteomatics / ERA5 rows of hist_daily, wind and solar Volue's or the Meteologica
+        # reanalysis, precipitation energy Volue's; an older sandbox (no `source` column) or a notebook run
+        # without gold access falls back and says so.
+        opts = hist_source_options(metric)
+        with c2:
+            choice = st.radio("Source", opts, horizontal=True, key=f"h_src_{metric}",
+                              format_func=lambda s: _SOURCE_LABEL.get(s, s)) if len(opts) > 1 else None
+        with c3:
+            view = st.radio("Show", ["Anomaly", "Actual vs normal"], horizontal=True, key="h_view")
+        with c4:
+            gran = st.radio("Period", ["Monthly", "Weekly", "Yearly"], horizontal=True, key="h_gran")
+        source, note = resolve_hist_source(metric, choice)
+        try:
+            cov = load_hist_coverage(metric, source)
+            years_avail = load_hist_years(metric, source)
+        except Exception as e:
+            st.error(f"Failed to read history: {e}")
+            return
+        if cov.empty or not years_avail:
+            status_banner("hist_daily is empty — run power_desk_refresh.py.", "warning")
+            return
+        have = set(cov["area"])
+        avail = [a for a in HIST_AREAS if a in have] + sorted(have - set(HIST_AREAS))
+        _keep("h_areas", avail, [a for a in DEFAULT_AREAS if a in avail] or avail[:4])
+        areas = st.multiselect("Countries", avail, key="h_areas", format_func=area_label)
+        y1, y2 = st.columns([1, 1])
+        _keep("h_years", years_avail, years_avail[-3:])
+        with y1:
+            years = st.multiselect("Years", years_avail, key="h_years")
+        with y2:
+            months = st.multiselect("Months", list(range(1, 13)), list(range(1, 13)),
+                                    format_func=lambda m: MONTH_NAMES[m - 1], key="h_months")
     if note:
         status_banner(note, "warning")
-    try:
-        years_avail = load_hist_years(metric, source)
-    except Exception as e:
-        st.error(f"Failed to read history: {e}")
-        return
-    if not years_avail:
-        status_banner("hist_daily is empty — run power_desk_refresh.py.", "warning")
-        return
-
-    y1, y2, y3, y4 = st.columns([2.4, 2.4, 1.2, 1.4])
-    with y1:
-        years = st.multiselect("Years (multiple allowed)", years_avail, years_avail[-3:], key="h_years")
-    with y2:
-        months = st.multiselect("Months (multiple allowed)", list(range(1, 13)), list(range(1, 13)),
-                                format_func=lambda m: MONTH_NAMES[m - 1], key="h_months")
-    with y3:
-        gran = st.radio("Granularity", ["Monthly", "Weekly", "Yearly"], key="h_gran")
-    with y4:
-        view = st.radio("View", ["Anomaly", "Actual vs normal"], key="h_view")
     if not (areas and years and months):
         st.info("Select at least one country, year and month.")
         return
@@ -119,8 +139,14 @@ def _render_history():
     agg = _aggregate(df, gran)
     a_col = "anomaly" if m["anomaly_kind"] == "diff" else "anomaly_pct"
     a_unit = m["unit"] if m["anomaly_kind"] == "diff" else "%"
+    icon = _METRIC_ICON.get(metric, "forecast")
+    src_note = HIST_SOURCE_NOTES.get(source, "")
+    late = cov[cov["area"].isin(areas) & (cov["first_day"] > pd.Timestamp(f"{min(years_avail)}-02-01"))]
+    if not late.empty and source != "Reanalysis":
+        src_note += (" · starts later: " if src_note else "starts later: ") + ", ".join(
+            f"{area_label(r.area)} {r.first_day:%b %Y}" for r in late.itertuples())
 
-    # KPI — mean over the whole selection per country
+    # --- the selection at a glance: mean over every selected year and month, per country ---
     sel_mean = df.groupby("area").agg(actual=("actual", "mean"), normal=("normal", "mean"))
     sel_mean["anom"] = sel_mean["actual"] - sel_mean["normal"] if a_col == "anomaly" else \
         (sel_mean["actual"] / sel_mean["normal"] - 1) * 100
@@ -130,29 +156,50 @@ def _render_history():
                          anomaly_unit=(f" {m['unit']}" if a_col == "anomaly" else "%"),
                          warm_is_positive=m["warm_is_positive"]) for a in areas])
 
-    st.divider()
-    title = f"{metric} — {gran.lower()} {'anomaly vs normal' if view == 'Anomaly' else 'actual and normal'}"
+    # --- the chosen period: one panel per country ---
+    what = f"{gran.lower()} anomaly vs normal ({a_unit})" if view == "Anomaly" else f"{gran.lower()} actual vs normal ({m['unit']})"
+    sec_header(icon, f"{metric} · {what}", src_note)
+    title = ""
     if view == "Anomaly":
-        st.plotly_chart(make_period_bars(agg, a_unit, title, "period", a_col, m["warm_is_positive"]),
-                        use_container_width=True)
+        fig = make_period_panels(agg, a_unit, title, "period", a_col, "anomaly", m["warm_is_positive"])
     else:
-        st.plotly_chart(make_period_lines(agg, m["unit"], title, "period", "actual"), use_container_width=True)
+        fig = make_period_panels(agg, m["unit"], title, "period", "actual", "actual")
+    st.plotly_chart(fig, use_container_width=True)
+    if view == "Anomaly" and not m["warm_is_positive"]:
+        st.caption("Blue = above normal (more supply), red = below normal.")
+    if view == "Anomaly" and source == "Volue":
+        fb = load_hist_fallback(metric, tuple(areas), source)
+        if not fb.empty:
+            st.caption("No dated Volue normal for " + ", ".join(f"{area_label(r.area)} until {r.last_day:%Y}" for r in fb.itertuples())
+                       + ": the normal there is the day-of-year average of the later years, so anomalies that far back "
+                         "partly show how the fleet (or hydro system) has grown since, not only the weather.")
 
     if gran == "Yearly":
         full = agg.groupby("area")["n_days"].transform("max")
         part = agg[agg["n_days"] < 0.9 * full]
         if not part.empty:
             st.caption("Part-years: " + ", ".join(sorted(f"{p}" for p in part["period"].unique())))
-    if gran == "Weekly":
+    if gran == "Weekly" and view == "Anomaly":
         st.plotly_chart(make_anomaly_heatmap(
             agg.rename(columns={"week_start": "day"}), a_col, a_unit,
             title=f"{metric} — weekly anomaly by country ({a_unit})"), use_container_width=True)
 
-    st.markdown("##### Year × month anomaly — full history")
+    # --- every year and month of the record: follows the Show switch ---
+    if view == "Anomaly":
+        sec_header("table", "Full history · year × month", f"monthly anomaly vs normal ({a_unit}) — every year on record, "
+                   "whatever the year and month filters above")
+    else:
+        sec_header("table", "Full history · year × month", f"monthly mean actual ({m['unit']}) — every year on record; "
+                   "the last row of each map is the normal")
     cols = st.columns(2)
     for i, a in enumerate(areas):
         with cols[i % 2]:
-            st.plotly_chart(make_year_month_heatmap(monthly_all, a, a_unit, a_col), use_container_width=True)
+            if view == "Anomaly":
+                fig = make_year_month_heatmap(monthly_all, a, a_unit, a_col, mode="anomaly",
+                                              warm_is_positive=m["warm_is_positive"])
+            else:
+                fig = make_year_month_heatmap(monthly_all, a, m["unit"], "actual", mode="actual")
+            st.plotly_chart(fig, use_container_width=True, key=f"h_hm_{a}_{view}")
 
     with st.expander("Values — table"):
         piv = agg.pivot_table(index="period", columns="area", values=a_col if view == "Anomaly" else "actual",
