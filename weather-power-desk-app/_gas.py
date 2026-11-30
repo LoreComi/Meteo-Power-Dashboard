@@ -478,35 +478,23 @@ def _delta_cell(v: float, bullish_positive: bool) -> str:
 
 
 def _delta_table(results: dict[str, dict], label_col: str) -> str:
-    """The scripts' `deltas_df`: countries down, runs across, cumulative column."""
+    """The scripts' `deltas_df`: countries down, runs across."""
     runs = list(results)
     if not runs:
         return ""
     bp = results[runs[0]]["bullish_positive"]
     areas = [r["area"] for r in results[runs[0]]["rows"]]
-    head = (f'<tr><th>{label_col}</th>' + "".join(f"<th>Δ {r}</th>" for r in runs)
-            + (f'<th>Δ cumulative</th>' if len(runs) > 1 else "") + "</tr>")
+    head = f'<tr><th>{label_col}</th>' + "".join(f"<th>Δ {r}</th>" for r in runs) + "</tr>"
     body = ""
     for i, area in enumerate(areas):
         body += f'<tr><td class="mc-region">{area}</td>'
-        per_run = []
         for r in runs:
-            row = results[r]["rows"][i]
-            per_run.append(row["delta"])
-            body += f"<td>{_delta_cell(row['delta'], bp)}</td>"
-        if len(runs) > 1:
-            vals = [v for v in per_run if not np.isnan(v)]
-            body += f"<td>{_delta_cell(float(np.sum(vals)) if vals else np.nan, bp)}</td>"
+            body += f"<td>{_delta_cell(results[r]['rows'][i]['delta'], bp)}</td>"
         body += "</tr>"
     # TOTAL row
     body += '<tr><td class="mc-region"><b>TOTAL</b></td>'
-    totals = []
     for r in runs:
-        totals.append(results[r]["total_delta"])
         body += f"<td><b>{_delta_cell(results[r]['total_delta'], bp)}</b></td>"
-    if len(runs) > 1:
-        vals = [v for v in totals if not np.isnan(v)]
-        body += f"<td><b>{_delta_cell(float(np.sum(vals)) if vals else np.nan, bp)}</b></td>"
     body += "</tr>"
     return f'<div class="mc-block"><table class="mc-table">{head}{body}</table></div>'
 
