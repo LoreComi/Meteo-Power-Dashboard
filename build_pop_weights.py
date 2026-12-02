@@ -67,7 +67,7 @@ COUNTRIES: dict[str, list[str]] = {
     "NL": ["Netherlands"], "BE": ["Belgium"], "PL": ["Poland"], "CZ": ["Czechia", "Czech Republic"],
     "HU": ["Hungary"], "NO": ["Norway"], "SE": ["Sweden"], "FI": ["Finland"], "DK": ["Denmark"],
     "PT": ["Portugal"], "SI": ["Slovenia"], "SK": ["Slovakia"], "HR": ["Croatia"],
-    "EE": ["Estonia"], "LV": ["Latvia"], "LT": ["Lithuania"],
+    "EE": ["Estonia"], "LV": ["Latvia"], "LT": ["Lithuania"], "RO": ["Romania"],
 }
 
 # Rough resident population, millions (Eurostat / ONS, 1 Jan 2024) — only a sanity
@@ -75,7 +75,7 @@ COUNTRIES: dict[str, list[str]] = {
 REFERENCE_MILLIONS = {
     "DE": 83.4, "FR": 68.4, "IT": 58.9, "ES": 48.6, "UK": 68.3, "NL": 17.9, "BE": 11.8, "PL": 36.6,
     "CZ": 10.9, "HU": 9.6, "NO": 5.5, "SE": 10.5, "FI": 5.6, "DK": 5.9, "PT": 10.6, "SI": 2.1,
-    "SK": 5.4, "HR": 3.9, "EE": 1.4, "LV": 1.9, "LT": 2.9,
+    "SK": 5.4, "HR": 3.9, "EE": 1.4, "LV": 1.9, "LT": 2.9, "RO": 19.0,
 }
 
 

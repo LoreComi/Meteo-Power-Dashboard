@@ -3,7 +3,7 @@
 The notebook (power_desk_refresh.py, cell 2) builds fcst_daily from dna_prod_silver.volue, which
 carries only part of Volue's catalogue. Missing there, but in Volue (wapi):
 
-  forecasts  Austria and Switzerland (temperature, wind, solar, precipitation energy), and the
+  forecasts  Austria, Switzerland and Romania (temperature, wind, solar, precipitation energy), and the
              national precipitation energy of Norway, Sweden, Spain, Italy and Portugal — the
              silver table has only NO1-5 / SE1-4 / IB / IT-NORD
   normals    the national temperature normal of CZ ES PT SK SI HR NO SE DK (silver has none, or
@@ -68,10 +68,10 @@ CURVES = {
 }
 # forecasts (with their normals) the silver table lacks
 FORECASTS: dict[str, list[str]] = {
-    "Temperature": ["AT", "CH"],
-    "Wind": ["AT", "CH"],
-    "Solar": ["AT", "CH"],
-    "Precipitation energy": ["NO", "SE", "ES", "IT", "PT", "AT", "CH"],
+    "Temperature": ["AT", "CH", "RO"],
+    "Wind": ["AT", "CH", "RO"],
+    "Solar": ["AT", "CH", "RO"],
+    "Precipitation energy": ["NO", "SE", "ES", "IT", "PT", "AT", "CH", "RO"],
 }
 # normals only — the forecast is in silver, its normal is not
 NORMALS_ONLY: dict[str, list[str]] = {

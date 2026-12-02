@@ -92,7 +92,7 @@ except Exception as e:  # governance jobs sometimes own these grants
 
 # DBTITLE 1,Lookup tables (mirror _config.py)
 AREAS = ["DE", "FR", "IT", "ES", "UK", "NL", "BE", "PL", "CZ", "HU", "NO", "SE", "FI", "DK",
-         "PT", "SI", "SK", "HR", "EE", "LV", "LT", "AT", "CH"]
+         "PT", "SI", "SK", "HR", "EE", "LV", "LT", "AT", "CH", "RO"]
 AREA_SQL = ",".join(f"'{a}'" for a in AREAS)
 
 METRICS = {
@@ -123,6 +123,8 @@ COUNTRY_BBOX = {
     "FI": (60.0, 66.0, 21.0, 30.0),  "DK": (54.5, 57.5, 8.0, 12.5),   "PT": (37.0, 42.0, -9.5, -6.5),
     "SI": (45.5, 46.5, 13.5, 16.5),  "SK": (47.5, 49.5, 17.0, 22.5),  "HR": (42.5, 46.5, 13.5, 19.5),
     "EE": (57.5, 59.5, 22.0, 28.0),  "LV": (55.5, 58.0, 21.0, 28.0),  "LT": (54.0, 56.5, 21.0, 26.5),
+    # last on purpose: the first matching box wins and Romania's west overlaps Hungary's east
+    "RO": (43.5, 48.3, 20.2, 29.7),
 }
 
 # Hydro areas: the silver table (long history, 2011-2013 →) covers the Western and
@@ -720,7 +722,7 @@ else:
 # revised afterwards (Austria's June-2025 solar: 1.2 GW in silver, 2.0 GW in Volue today), so silver
 # days next to API days would put a step in the series where they meet. Series the API table does not
 # hold (and every series while the table is missing) stay on silver.
-HIST_AREAS = AREAS + ["RO", "BG", "GR"]          # the forecast tabs have no rows for these three, the history has
+HIST_AREAS = AREAS + ["BG", "GR"]                # the forecast tabs have no rows for these two, the history has
 HIST_AREA_SQL = ",".join(f"'{a}'" for a in HIST_AREAS)
 HIST_EXTRA = f"{SBX}.hist_extra_daily"
 try:

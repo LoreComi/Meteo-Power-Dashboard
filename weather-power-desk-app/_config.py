@@ -137,10 +137,12 @@ AREAS: dict[str, str] = {
     "HU": "Hungary", "NO": "Norway", "SE": "Sweden", "FI": "Finland", "DK": "Denmark",
     "PT": "Portugal", "SI": "Slovenia", "SK": "Slovakia", "HR": "Croatia",
     "EE": "Estonia", "LV": "Latvia", "LT": "Lithuania", "AT": "Austria", "CH": "Switzerland",
+    "RO": "Romania",
 }
-# The Historical section also has Romania, Bulgaria and Greece (Volue history from 2013, via pipeline/volue_hist_extra.py)
+# The Historical section also has Bulgaria and Greece (Volue history from 2013, via pipeline/volue_hist_extra.py)
 # — countries the forecast tabs have no rows for, so they are not in AREAS (which feeds every picker there).
-HIST_AREAS: dict[str, str] = {**AREAS, "RO": "Romania", "BG": "Bulgaria", "GR": "Greece"}
+# Romania is in AREAS: its forecasts come from wapi through pipeline/volue_fcst_extra.py (silver has none).
+HIST_AREAS: dict[str, str] = {**AREAS, "BG": "Bulgaria", "GR": "Greece"}
 DEFAULT_AREAS = ["DE", "FR", "IT", "ES", "UK", "NL"]
 # The Forecast → Values tab (the anomaly heatmap and the fan charts) opens on these
 ANOMALY_VIEW_DEFAULT_AREAS = ["DE", "FR", "IT"]
@@ -178,6 +180,8 @@ COUNTRY_BBOX: dict[str, dict] = {
     "EE": {"lat_min": 57.5, "lat_max": 59.5, "lon_min": 22.0, "lon_max": 28.0},
     "LV": {"lat_min": 55.5, "lat_max": 58.0, "lon_min": 21.0, "lon_max": 28.0},
     "LT": {"lat_min": 54.0, "lat_max": 56.5, "lon_min": 21.0, "lon_max": 26.5},
+    # last on purpose: the first matching box wins, and Romania's west overlaps Hungary's east
+    "RO": {"lat_min": 43.5, "lat_max": 48.3, "lon_min": 20.2, "lon_max": 29.7},
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -325,7 +329,7 @@ MORNING_CURVES: dict[str, dict] = {
     "spv": {"fcst": "pro {r} spv {run} mwh/h cet min15 f", "norm": "pro {r} spv mwh/h cet min15 n"},
     "rre": {"fcst": "rre {r} {run} gwh cet min15 f",       "norm": "rre {r} gwh cet min15 n"},
 }
-MORNING_REGION_CODES = ["fr", "de", "uk", "it", "hu", "np", "ib", "see", "cwe", "it-nord"]
+MORNING_REGION_CODES = ["fr", "de", "uk", "it", "hu", "np", "ib", "see", "cwe", "it-nord", "ro"]
 
 # Runs materialised for the Morning Call. EC 00z is the report's run; the rest
 # power the "confront the models" view. Label -> Volue curve pattern.
@@ -1257,6 +1261,16 @@ DEEP_DIVE_COUNTRIES: dict[str, dict] = {
     "Belgium":     {"tt": "be", "wnd": "be", "spv": "be", "scenario": ["BE"]},
     "Hungary":     {"tt": "hu", "spv": "hu", "block_overrides": {"spv": {"fmt": "{:.2f}", "heat_scale": 0.2}},
                     "scenario": ["HU"]},
+    # Romania: Volue curves through pipeline/volue_morning.py (region 'ro'); no hydro production area of its
+    # own (hydro_prod_daily has only the SEE aggregate) and no scenario members yet. Its country curves are
+    # small next to the aggregates' (wind normal ~1.2 GW against Germany's 25, solar ~0.4 GW in winter), so
+    # those two blocks have their own scale and decimals; the precipitation energy (~43 GWh a day, Germany's
+    # ~52) shares Germany's.
+    "Romania":     {"tt": "ro", "wnd": "ro", "spv": "ro", "rre": "ro", "rre_label": "Romania",
+                    "block_overrides": {"wnd": {"fmt": "{:.2f}", "heat_scale": 0.3},
+                                        "spv": {"fmt": "{:.2f}", "heat_scale": 0.2},
+                                        "rre": {"fmt": "{:.2f}", "heat_scale": 0.1}},
+                    "hydro_level": "RO", "scenario": ["RO"]},
 }
 DEEP_DIVE_DEFAULT = "Germany"
 DEEP_DIVE_HYDRO_WINDOW_DAYS = HYDRO_PROD_WINDOW_DAYS
