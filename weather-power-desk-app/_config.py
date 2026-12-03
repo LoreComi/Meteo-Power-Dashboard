@@ -695,13 +695,16 @@ GAS_HIST_LOOKBACK_DAYS = 10          # trailing actual days: MAX_LAG_DAYS (6) + 
 GAS_TOTAL_SIGNAL_GWH = 1000          # |cumulative delta| above this = a trade signal
 
 # ══════════════════════════════════════════════════════════════════════════════
-# POWER DEMAND (load vs temperature, and the forecast's temperature sensitivity)
+# POWER DEMAND (load vs temperature, the forecast's temperature sensitivity, the load forecast)
 # ══════════════════════════════════════════════════════════════════════════════
-# Both tables are written by Power_dashboard/pipeline/eq_load.py (--only load):
-#   power_load_daily   area, day, load (MW, daily mean of the actual), temp (°C, the
-#                      consumption-weighted temperature), their normals — since 2015
-#   power_load_fcst    the latest issue per model: temperature and load per day, the
-#                      members' temperature range, and the MW per °C the members imply
+# The tables are written by Power_dashboard/pipeline/eq_load.py (--only load):
+#   power_load_daily      area, day, load (MW, daily mean of the actual), temp (°C, the
+#                         consumption-weighted temperature), their normals — since 2015
+#   power_load_fcst       the latest issue per model: temperature and load per day, the
+#                         members' temperature range, and the MW per °C the members imply
+#   power_load_fcst_hist  every issue per model (ensemble-mean temperature and load),
+#                         the last 90 days read back on the first run — what the Load
+#                         forecast view scores
 # The curves are fitted in the app from power_load_daily (_power_demand_model.py).
 #
 # Sensitivity method — the fitted curve, not the members. Both were tried on the
@@ -727,6 +730,32 @@ POWER_SLOPE_REF_TEMPS_C = [0, 5, 10, 15, 20, 25]   # the per-year table reads ev
 POWER_FLAT_PCT_PER_C = 0.15          # |slope| under this % of load per °C reads as "flat" (between heating and cooling)
 POWER_MEMBER_MIN_R2 = 0.3            # a day's member-implied slope counts only above this R²
 POWER_PARTIAL_DAYS = 730             # season-adjusted actual days drawn behind the response curve
+
+# Load forecast view — the provider's load forecast scored against the actual load.
+# Per lead day (forecast day − issue day, UTC): bias = mean(forecast − actual), MAE,
+# and skill = 1 − MAE / MAE of the normal on the same days (0 = no better than the
+# normal, 1 = perfect, below 0 = worse). Only published actuals are scored (load_source
+# 'actual': NL's synthetic consumption is left out).
+POWER_LOAD_FCST_HIST_TABLE = "power_load_fcst_hist"
+POWER_SKILL_WINDOWS_D = [7, 14, 30, 60]      # target days scored, back from yesterday
+POWER_SKILL_DEFAULT_D = 14
+POWER_SKILL_LEADS: dict[str, tuple[int, int]] = {"D+1": (1, 1), "D+2–5": (2, 5), "D+6–10": (6, 10), "D+11–14": (11, 14)}
+POWER_SKILL_DEFAULT_LEAD = "D+1"
+POWER_SKILL_MIN_DAYS = 5             # a lead day's bias correction needs this many scored days
+POWER_FCST_PAST_DAYS = 21            # actual days drawn in front of the latest forecast (at least)
+# The own curve's recent-bias correction: its level is anchored on a year, so it misses a
+# level shift of the last weeks the provider's forecast already carries. Taken off: half
+# of the curve's error over the days before the issue (actual temperature in — the load
+# model's drift, not the weather's), weighted with a 3-day half-life, at most 12 days.
+# Chosen on a backtest, not tuned on the scored window: 90 days of 00z issues to 3 Dec
+# 2026, 15 countries, the curve refitted daily as in the app. MAE as % of the
+# uncorrected curve, D+0 / D+1 / D+2–5 / D+6–10 / D+11–14: EC-ENS 83 / 86 / 90 / 95 / 96,
+# AIFS-ENS the same; better in both halves of the period and in 14 of 15 countries.
+# Taking the whole error, or a 7- or 14-day half-life, gained less or not in both
+# halves; fading the correction with the lead gave up most of the gain past D+5.
+POWER_OWN_BIAS_HALFLIFE_D = 3.0
+POWER_OWN_BIAS_DAYS = 12
+POWER_OWN_BIAS_WEIGHT = 0.5
 
 # ══════════════════════════════════════════════════════════════════════════════
 # AI MORNING BRIEF (two agent families)

@@ -20,7 +20,7 @@ from _style import (
     CATEGORICAL, PROVIDER_COLORS, SCENARIO_COLORS, ENS_FAN_ALPHA, SEQ_BLUE,
     DIV_NEG, DIV_POS, DIV_MID, STATUS_WARNING, STATUS_GOOD, STATUS_CRITICAL,
     HYDRO_HIST_GREY, HYDRO_CURRENT_RED, hydro_recent_colours, hex_to_rgba,
-    CAT_BLUE, CAT_ORANGE, CAT_RED, CAT_AQUA, CAT_VIOLET, CAT_MAGENTA, CAT_YELLOW,
+    CAT_BLUE, CAT_ORANGE, CAT_RED, CAT_AQUA, CAT_VIOLET, CAT_MAGENTA, CAT_YELLOW, CAT_GREEN,
 )
 
 from _config import MAP_EUROPE_BBOX, HYDRO_MAP_EXTENT
@@ -1924,6 +1924,135 @@ def make_sensitivity_days(days: pd.DataFrame, delta: float, w_start, w_end, titl
                      tickformat=",.0f", row=2, col=1)
     for ann in fig.layout.annotations:
         ann.font = dict(size=11, color=INK_SECONDARY)
+    return fig
+
+
+# Load forecast view: the provider's forecast in its model's hue, the own curve's in
+# green whatever the model, the actual in ink, the normal dashed.
+POWER_MODEL_COLORS = {"EC-ENS": CAT_BLUE, "AIFS-ENS": CAT_ORANGE}
+POWER_OWN_COLOR = CAT_GREEN
+
+
+def make_load_forecast_chart(actual: pd.DataFrame, latest: pd.DataFrame, own_latest: pd.DataFrame | None,
+                             past: pd.DataFrame | None, corrected: pd.DataFrame | None, issue, model: str,
+                             lead_label: str, title: str) -> go.Figure:
+    """The load forecasts in front of the actual: the actual days (ink) and the normal
+    (dashed) over the whole span; the latest issue — the provider's in the model's
+    colour, the own curve's on the same temperature in green, and, off by default, the
+    provider's minus its recent bias per lead day; on the past days what both had
+    forecast for them at the chosen lead (hollow markers), the hits and misses behind
+    the scores. `actual`: day, load, load_normal (MW); `latest`: day, load; `own_latest`:
+    day, own; `past`: day, load, own; `corrected`: day, load."""
+    colour = POWER_MODEL_COLORS.get(model, CAT_BLUE)
+    fig = _base_fig(title, height=440)
+    a = actual.sort_values("day")
+    if a["load_normal"].notna().any():
+        fig.add_trace(go.Scatter(x=a["day"], y=a["load_normal"] / 1000.0, mode="lines", name="Normal",
+                                 line=dict(color=INK_MUTED, width=1.4, dash="dash"),
+                                 hovertemplate="normal %{y:,.1f} GW<extra></extra>"))
+    act = a.dropna(subset=["load"])
+    fig.add_trace(go.Scatter(x=act["day"], y=act["load"] / 1000.0, mode="lines+markers", name="Actual",
+                             line=dict(color=INK_PRIMARY, width=2.4), marker=dict(size=5),
+                             hovertemplate="actual %{y:,.1f} GW<extra></extra>"))
+    if past is not None and not past.empty:
+        for col, name, c, symbol in (("load", f"Provider at {lead_label}", colour, "circle"),
+                                     ("own", f"Own curve at {lead_label}", POWER_OWN_COLOR, "diamond")):
+            p = past.dropna(subset=[col])
+            if not p.empty:
+                fig.add_trace(go.Scatter(x=p["day"], y=p[col] / 1000.0, mode="markers", name=name,
+                                         marker=dict(size=9, symbol=symbol, color="rgba(0,0,0,0)", line=dict(color=c, width=2)),
+                                         hovertemplate=name.lower() + " %{y:,.1f} GW<extra></extra>"))
+    if latest is not None and not latest.empty:
+        lt = latest.sort_values("day")
+        fig.add_trace(go.Scatter(x=lt["day"], y=lt["load"] / 1000.0, mode="lines+markers",
+                                 name=f"Provider · {model} {issue:%a %d %b %H}z", line=dict(color=colour, width=2.6),
+                                 marker=dict(size=5), hovertemplate="provider %{y:,.1f} GW<extra></extra>"))
+    if own_latest is not None and not own_latest.empty:
+        ol = own_latest.sort_values("day")
+        fig.add_trace(go.Scatter(x=ol["day"], y=ol["own"] / 1000.0, mode="lines+markers",
+                                 name=f"Own curve · {model} temperature", line=dict(color=POWER_OWN_COLOR, width=2.6),
+                                 marker=dict(size=5, symbol="diamond"), hovertemplate="own curve %{y:,.1f} GW<extra></extra>"))
+    if corrected is not None and not corrected.empty:
+        fig.add_trace(go.Scatter(x=corrected["day"], y=corrected["load"] / 1000.0, mode="lines",
+                                 name="Provider minus its recent bias", line=dict(color=colour, width=2, dash="dot"),
+                                 visible="legendonly", hovertemplate="provider minus its bias %{y:,.1f} GW<extra></extra>"))
+    fig.add_vline(x=pd.Timestamp(issue).normalize().to_pydatetime(), line_color=BASELINE, line_width=1, line_dash="dot")
+    fig.update_layout(hovermode="x unified")
+    fig.update_xaxes(tickformat="%a %d %b")
+    fig.update_yaxes(title_text="GW (daily mean)", tickformat=",.0f")
+    return fig
+
+
+def make_skill_by_lead(lines: list[tuple[str, str, str, pd.DataFrame]], title: str) -> go.Figure:
+    """Bias (left) and mean absolute error (right) per lead day, the forecasts side by
+    side on the same target days. `lines`: (name, colour, dash, frame) with frame:
+    lead_day, bias, mae (MW), bias_pct, mae_pct, n."""
+    from plotly.subplots import make_subplots
+
+    fig = make_subplots(rows=1, cols=2, horizontal_spacing=0.1,
+                        subplot_titles=("Bias — forecast minus actual (MW)", "Mean absolute error (MW)"))
+    layout = {k: v for k, v in PLOTLY_LAYOUT.items() if k not in ("xaxis", "yaxis", "hovermode")}
+    fig.update_layout(**layout, title=dict(text=title, font=dict(size=14)), height=380, hovermode="x unified")
+    for name, colour, dash, d in lines:
+        if d is None or d.empty:
+            continue
+        for col, pct, c, fmt in (("bias", "bias_pct", 1, "%{y:+,.0f} MW (%{customdata[0]:+.1f} %)"),
+                                 ("mae", "mae_pct", 2, "%{y:,.0f} MW (%{customdata[0]:.1f} %)")):
+            fig.add_trace(go.Scatter(x=d["lead_day"], y=d[col], mode="lines+markers", name=name, legendgroup=name,
+                                     showlegend=c == 1, line=dict(color=colour, width=2.4 if dash == "solid" else 1.6, dash=dash),
+                                     marker=dict(size=6 if dash == "solid" else 4),
+                                     customdata=np.column_stack([d[pct], d["n"]]),
+                                     hovertemplate=f"{name} {fmt} · %{{customdata[1]}} days<extra></extra>"),
+                          row=1, col=c)
+    fig.add_hline(y=0, line_color=BASELINE, line_width=1.2, row=1, col=1)
+    for c in (1, 2):
+        fig.update_xaxes(title_text="Lead day (D+n)", title_font=dict(size=11, color=INK_SECONDARY), dtick=1,
+                         zeroline=False, gridcolor=GRIDLINE, linecolor=GRIDLINE,
+                         tickfont=dict(color=INK_MUTED, size=10), row=1, col=c)
+        fig.update_yaxes(tickformat=",.0f", gridcolor=GRIDLINE, linecolor=GRIDLINE, tickfont=dict(color=INK_MUTED, size=10),
+                         rangemode="tozero" if c == 2 else "normal", row=1, col=c)
+    for ann in fig.layout.annotations:
+        ann.font = dict(size=11, color=INK_SECONDARY)
+    return fig
+
+
+def make_daily_error_chart(d: pd.DataFrame, model: str, title: str) -> go.Figure:
+    """Day by day over the scored window at one lead: the provider's and the own
+    curve's error (bars side by side, forecast minus actual), the part the temperature
+    error alone accounts for (that error × the country's MW per °C, ink line) and the
+    temperature error itself (°C, right axis, dotted — the two forecasts share it).
+    Frame: day, err, err_own, temp_err, err_temp (NaN without a curve)."""
+    from plotly.subplots import make_subplots
+
+    colour = POWER_MODEL_COLORS.get(model, CAT_BLUE)
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    layout = {k: v for k, v in PLOTLY_LAYOUT.items() if k != "hovermode"}
+    fig.update_layout(**layout, title=dict(text=title, font=dict(size=14)), height=380, bargap=0.2, barmode="group",
+                      hovermode="x unified")
+    fig.add_trace(go.Bar(x=d["day"], y=d["err"], name="Provider", marker_color=hex_to_rgba(colour, 0.85),
+                         marker_line_width=0, hovertemplate="provider %{y:+,.0f} MW<extra></extra>"), secondary_y=False)
+    if d["err_own"].notna().any():
+        fig.add_trace(go.Bar(x=d["day"], y=d["err_own"], name="Own curve", marker_color=hex_to_rgba(POWER_OWN_COLOR, 0.85),
+                             marker_line_width=0, hovertemplate="own curve %{y:+,.0f} MW<extra></extra>"), secondary_y=False)
+    if d["err_temp"].notna().any():
+        fig.add_trace(go.Scatter(x=d["day"], y=d["err_temp"], mode="lines+markers", name="From the temperature error",
+                                 line=dict(color=INK_PRIMARY, width=2), marker=dict(size=5),
+                                 hovertemplate="from temperature %{y:+,.0f} MW<extra></extra>"), secondary_y=False)
+    fig.add_trace(go.Scatter(x=d["day"], y=d["temp_err"], mode="lines", name="Temperature error (°C)",
+                             line=dict(color=INK_MUTED, width=1.6, dash="dot"),
+                             hovertemplate="temperature error %{y:+.1f} °C<extra></extra>"), secondary_y=True)
+    fig.add_hline(y=0, line_color=BASELINE, line_width=1.2)
+    fig.update_xaxes(tickformat="%a %d %b")
+    # both axes share their zero: the MW range padded, the °C range the same shape scaled
+    mw = np.concatenate([d[c].to_numpy(float) for c in ("err", "err_own", "err_temp")] + [np.array([0.0])])
+    lo, hi = float(np.nanmin(mw)), float(np.nanmax(mw))
+    pad = 0.12 * max(hi - lo, 1.0)
+    lo, hi = lo - (pad if lo < 0 else 0.0), hi + (pad if hi > 0 else 0.0)
+    lim_t = max(float(np.nanmax(np.abs(d["temp_err"]))) if d["temp_err"].notna().any() else 0.0, 0.5) * 1.15
+    k = lim_t / max(abs(lo), abs(hi))
+    fig.update_yaxes(title_text="MW", tickformat=",.0f", range=[lo, hi], secondary_y=False)
+    fig.update_yaxes(title_text="°C", range=[lo * k, hi * k], showgrid=False, zeroline=False,
+                     tickfont=dict(color=INK_MUTED, size=10), secondary_y=True)
     return fig
 
 

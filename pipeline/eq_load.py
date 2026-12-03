@@ -37,6 +37,16 @@ power_load_fcst (MERGE key: area, model, day) — the latest issue per model, pe
                the same issue.
 Older issues of a model are pruned after the MERGE. ≈ 21 areas × 2 models × 15 days.
 
+power_load_fcst_hist (MERGE key: area, model, reference_date, day) — every issue, kept:
+  temp, load   the ensemble mean of the same two forecast curves, per issue and day
+               (no members: EQ serves 25 past issues per call without them). The
+               Load forecast view scores them against power_load_daily — bias and
+               MAE per lead day, skill against the normal. A country / model not in the
+               table yet — or --backfill — is read from LOAD_FCST_HIST_BACKFILL_DAYS back
+               (EQ keeps the issues); after that from a day before its latest archived
+               issue, so the issues between two runs (12z, AIFS 06z / 18z) are caught.
+               Issues older than LOAD_FCST_HIST_KEEP_DAYS are pruned.
+
     python run_daily.py --only load
     python run_daily.py --only load --backfill
     python run_daily.py --only load --dry-run
@@ -63,6 +73,13 @@ FCST_COLUMNS = [
     ("mem_slope", "DOUBLE"), ("mem_se", "DOUBLE"), ("mem_r2", "DOUBLE"), ("loaded_at", "TIMESTAMP"),
 ]
 FCST_KEYS = ["area", "model", "day"]
+FCST_HIST_COLUMNS = [
+    ("area", "STRING"), ("model", "STRING"), ("reference_date", "TIMESTAMP"), ("day", "DATE"), ("lead_day", "INT"),
+    ("temp", "DOUBLE"), ("load", "DOUBLE"), ("loaded_at", "TIMESTAMP"),
+]
+FCST_HIST_KEYS = ["area", "model", "reference_date", "day"]
+ISSUES_PER_CALL = 25                 # EQ's limit for instances loaded without scenarios
+HIST_OVERLAP = pd.Timedelta(days=1)  # re-read before the latest archived issue
 
 AREA_TO_EQ = {"UK": "GB"}
 LOAD_ACTUAL = "{a} Consumption MWh/h {res} Actual"
@@ -236,6 +253,94 @@ def load_area_forecast(eq, area: str, model: str) -> pd.DataFrame:
     return out
 
 
+def _issues(eq, curve: str, model: str, since: pd.Timestamp) -> dict[pd.Timestamp, pd.Series]:
+    """Every issue of `model` of one forecast curve issued since `since` (naive UTC):
+    issue time -> ensemble-mean daily series. EQ returns the latest ISSUES_PER_CALL, so
+    the pages walk back from the newest until they reach `since`."""
+    from energyquantified.time import Frequency
+    from energyquantified.metadata import Aggregation
+    out: dict[pd.Timestamp, pd.Series] = {}
+    before = None
+    while True:
+        lst = _retry(lambda: eq.instances.load(curve, tags=[model], limit=ISSUES_PER_CALL,
+                                               issued_at_earliest=since.to_pydatetime(),
+                                               issued_at_latest=before.to_pydatetime() if before is not None else None,
+                                               frequency=Frequency.P1D, aggregation=Aggregation.AVERAGE,
+                                               threshold_pct=10), f"issues {curve}")
+        new = 0
+        for ts in lst or []:
+            issued = _naive_utc(ts.instance.issued)
+            if issued not in out:
+                out[issued] = _members(ts)[0]
+                new += 1
+        if len(lst or []) < ISSUES_PER_CALL or not new:
+            return out
+        before = min(out) - pd.Timedelta(seconds=1)
+
+
+def load_area_issues(eq, area: str, model: str, since: pd.Timestamp) -> pd.DataFrame:
+    """Every issue of `model` since `since` for one country: per issue and day the
+    ensemble-mean temperature and load forecast — what the forecast's skill is scored on."""
+    a = AREA_TO_EQ.get(area, area)
+    temp = _issues(eq, TEMP_FORECAST.format(a=a), model, since)
+    try:
+        load = _issues(eq, LOAD_FORECAST.format(a=a), model, since)
+    except Exception as e:
+        log.info("  %s [%s] past load forecasts: %s", area, model, str(e)[:120])
+        load = {}
+    frames = []
+    for issued in sorted(set(temp) | set(load)):
+        df = pd.DataFrame({"temp": temp.get(issued, pd.Series(dtype=float)),
+                           "load": load.get(issued, pd.Series(dtype=float))}).dropna(how="all")
+        if df.empty:
+            continue
+        df = df.reset_index(names="day")
+        df["lead_day"] = [(d.date() - issued.date()).days for d in df["day"]]
+        df["day"] = [d.date() for d in df["day"]]
+        df["reference_date"] = issued
+        frames.append(df)
+    if not frames:
+        return pd.DataFrame()
+    out = pd.concat(frames, ignore_index=True)
+    out["area"], out["model"] = area, model
+    return out
+
+
+def archive_issues(settings, writer, eq, now: pd.Timestamp, today: dt.date, backfill: bool) -> int:
+    """power_load_fcst_hist: the issues since each country / model's latest archived one."""
+    table = settings.load_fcst_hist_table_fq
+    writer.ensure_table(table, FCST_HIST_COLUMNS,
+                        "Every temperature and load forecast issue per country and model from Energy Quantified "
+                        "(ensemble mean), kept to score the load forecast against the actual. Written by "
+                        "Power_dashboard/pipeline/eq_load.py.")
+    have = writer.table_max(table, "reference_date", group_by="area, model")
+    latest = {} if have is None or have.empty else \
+        {(str(a), str(m)): pd.Timestamp(mx) for a, m, mx in have.itertuples(index=False) if mx is not None}
+    start = pd.Timestamp(today - dt.timedelta(days=settings.load_fcst_hist_backfill_days))
+    t0, n = time.time(), 0
+    for model in settings.load_fcst_models:
+        frames = []
+        for area in settings.load_areas:
+            last = latest.get((area, model))
+            since = start if (backfill or last is None) else _naive_utc(last) - HIST_OVERLAP
+            try:
+                df = load_area_issues(eq, area, model, since)
+            except Exception as e:
+                log.info("  %s [%s] past issues: %s", area, model, str(e)[:140])
+                continue
+            if not df.empty:
+                frames.append(df)
+        if frames:
+            hist = pd.concat(frames, ignore_index=True)
+            hist["loaded_at"] = now
+            n += writer.merge(table, hist[[c for c, _ in FCST_HIST_COLUMNS]], FCST_HIST_KEYS)
+            log.info("load forecast archive %s: %d issues, %d areas, %.0f s", model, hist["reference_date"].nunique(),
+                     hist["area"].nunique(), time.time() - t0)
+    keep = now - pd.Timedelta(days=settings.load_fcst_hist_keep_days)
+    writer.prune(table, f"reference_date < TIMESTAMP '{keep:%Y-%m-%d %H:%M:%S}'")
+    return n
+
+
 # ─── orchestration ──────────────────────────────────────────────────────────────
 
 def run(settings, writer, backfill: bool = False, today: dt.date | None = None) -> dict:
@@ -304,7 +409,13 @@ def run(settings, writer, backfill: bool = False, today: dt.date | None = None) 
         latest = fc.groupby("model")["reference_date"].max().to_dict()
         for model, ref in latest.items():
             writer.prune(ftable, f"model = '{model}' AND reference_date < TIMESTAMP '{ref:%Y-%m-%d %H:%M:%S}'")
-    summary = {"history_rows": n_hist, "forecast_rows": n_fcst,
+    # archive: every issue, for the skill scores
+    try:
+        n_arch = archive_issues(settings, writer, eq, now, today, backfill)
+    except Exception as e:
+        log.error("load forecast archive: FAILED — %s", str(e)[:200])
+        n_arch = 0
+    summary = {"history_rows": n_hist, "forecast_rows": n_fcst, "archive_rows": n_arch,
                "issues": {m: f"{t:%d %b %Hz}" for m, t in latest.items()}, "seconds": round(time.time() - t0)}
     log.info("load done: %s", summary)
     return summary

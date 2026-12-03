@@ -36,7 +36,7 @@ the table is rewritten — the curves are never older than the data.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
@@ -314,6 +314,83 @@ def fit_curve(df: pd.DataFrame, area: str, n_harmonics: int = N_HARMONICS,
                      resid_std=float(np.sqrt(np.average(resid ** 2, weights=w))), backtest_mae=backtest_mae,
                      backtest_mae_naive=naive_mae, n_obs=int(len(d)), mean_load=float(y[hold].mean()),
                      t_min=float(np.nanmin(T)), t_max=float(np.nanmax(T)))
+
+
+def refit_before(curve: LoadCurve, df: pd.DataFrame, cutoff, half_life_years: float = WEIGHT_HALFLIFE_YEARS,
+                 anchor_days: int = HOLDOUT_DAYS) -> LoadCurve | None:
+    """`curve` as it would have stood on `cutoff`: its shape (thermal inertia, structure,
+    knots) kept, its coefficients and level refitted on the days before `cutoff` only —
+    to score forecasts on days the fit has not seen. None when too few days are left."""
+    d = _prepare(df, curve.area)
+    col = f"t{curve.half_life_days}"
+    d = d[d.index < pd.Timestamp(cutoff)].dropna(subset=["load", col])
+    if len(d) < MIN_FIT_DAYS:
+        return None
+    w = 0.5 ** ((d.index.max() - d.index).days.to_numpy() / 365.25 / half_life_years)
+    X, names = _design(d[col].to_numpy(), d["daytype"].to_numpy(), d["doy"].to_numpy(), curve.k_cold, curve.k_hot,
+                       curve.n_harmonics)
+    y = d["load"].to_numpy()
+    coef, _ = _wls(X, y, w)
+    recent = d.index > d.index.max() - pd.Timedelta(days=anchor_days)
+    bias = float((y[recent] - (X @ coef)[recent]).mean())
+    return replace(curve, names=names, coef=[float(c) for c in coef], bias_correction=bias, n_obs=int(len(d)))
+
+
+def forecast_issues(curve: LoadCurve, fc: pd.DataFrame, temp_actual: pd.Series) -> pd.DataFrame:
+    """The curve's load forecast for many issues at once. `fc`: reference_date, day,
+    temp — one country's temperature forecasts, any number of issues; `temp_actual`:
+    its actual daily temperature by day. Each issue's effective temperature runs over
+    its own forecast days and, before the first of them, over the actual temperature
+    (the sensitivity view's seeding), so one forecast never mixes two issues.
+    Returns reference_date, day, own (MW)."""
+    f = (fc[["reference_date", "day", "temp"]].dropna(subset=["temp"])
+         .drop_duplicates(["reference_date", "day"]).reset_index(drop=True))
+    if f.empty:
+        return pd.DataFrame(columns=["reference_date", "day", "own"])
+    T = f["temp"].to_numpy(float)
+    if curve.half_life_days > 0:
+        w = np.array([0.5 ** (k / curve.half_life_days) for k in range(MAX_LAG_DAYS + 1)])
+        w /= w.sum()
+        by_issue = f.set_index(["reference_date", "day"])["temp"]
+        first = f.groupby("reference_date")["day"].transform("min").to_numpy()
+        act = temp_actual.dropna()
+        act = act[~act.index.duplicated()]
+        teff = np.zeros(len(f))
+        for k, wk in enumerate(w):
+            s = f["day"] - pd.Timedelta(days=k)
+            fc_v = by_issue.reindex(pd.MultiIndex.from_arrays([f["reference_date"], s])).to_numpy(float)
+            act_v = act.reindex(s).to_numpy(float)
+            before = s.to_numpy() < first
+            v = np.where(before, act_v, fc_v)
+            v = np.where(np.isnan(v), np.where(before, fc_v, act_v), v)     # a gap on one side: the other
+            teff += wk * np.where(np.isnan(v), T, v)                         # neither: the day's own forecast
+        T = teff
+    return f[["reference_date", "day"]].assign(own=curve.predict(T, f["day"]))
+
+
+def recent_bias(curve: LoadCurve, df: pd.DataFrame, dates, half_life_days: float, max_days: int) -> pd.Series:
+    """The curve's recent error on each of `dates`: actual − curve (MW) over the
+    `max_days` days before the date, weighted 0.5^(age / half_life_days). The curve is
+    read at the actual temperature, so this is the load model's drift, not the weather
+    forecast's; only days before the date count — what an issue that day could know.
+    0 where there are none. `df`: day, load, temp. Indexed by date."""
+    h = df.assign(day=pd.to_datetime(df["day"]).dt.normalize()).drop_duplicates("day").set_index("day").sort_index()
+    dates = pd.DatetimeIndex(pd.to_datetime(list(dates))).normalize().unique()
+    if h.empty or dates.empty:
+        return pd.Series(0.0, index=dates)
+    teff = effective_temperature(h["temp"].asfreq("D").interpolate(limit=3), curve.half_life_days)
+    span = pd.date_range(dates.min() - pd.Timedelta(days=max_days), dates.max() - pd.Timedelta(days=1), freq="D")
+    resid = pd.Series(h["load"].reindex(span).to_numpy(float) - curve.predict(teff.reindex(span).to_numpy(float), span),
+                      index=span)
+    out = {}
+    for t in dates:
+        r = resid.loc[t - pd.Timedelta(days=max_days):t - pd.Timedelta(days=1)].dropna()
+        if r.empty:
+            out[t] = 0.0
+            continue
+        w = 0.5 ** ((t - pd.Timedelta(days=1) - r.index).days.to_numpy() / half_life_days)
+        out[t] = float(np.sum(w * r.to_numpy()) / w.sum())
+    return pd.Series(out)
 
 
 def fit_subset(days, load, temp, area: str, min_days: int = 30) -> LoadCurve | None:

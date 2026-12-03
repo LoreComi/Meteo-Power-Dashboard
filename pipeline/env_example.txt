@@ -90,4 +90,6 @@ MERGE_CHUNK_ROWS=2000
 # LOAD_HISTORY_START=2015-01-01          first day of a country's first load (EQ's actual consumption starts in 2015)
 # LOAD_REFRESH_DAYS=45                   days re-sent every run
 # LOAD_NORMAL_AHEAD_DAYS=20              normals loaded this far past today
-# LOAD_TABLE=power_load_daily   LOAD_FCST_TABLE=power_load_fcst
+# LOAD_FCST_HIST_BACKFILL_DAYS=90        past forecast issues read on the first run (the skill scores)
+# LOAD_FCST_HIST_KEEP_DAYS=400           archived issues older than this are pruned
+# LOAD_TABLE=power_load_daily   LOAD_FCST_TABLE=power_load_fcst   LOAD_FCST_HIST_TABLE=power_load_fcst_hist

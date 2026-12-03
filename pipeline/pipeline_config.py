@@ -179,6 +179,9 @@ class Settings:
     load_history_start: dt.date = dt.date(2015, 1, 1)    # EQ's actual consumption starts in 2015
     load_refresh_days: int = 45                          # days re-sent every run (TSOs revise actuals)
     load_normal_ahead_days: int = 20                     # normals loaded this far past today (the forecast horizon)
+    load_fcst_hist_table: str = "power_load_fcst_hist"
+    load_fcst_hist_backfill_days: int = 90               # past issues read on the first run (EQ keeps them)
+    load_fcst_hist_keep_days: int = 400                  # archived issues older than this are pruned
 
     @property
     def load_table_fq(self) -> str:
@@ -187,6 +190,10 @@ class Settings:
     @property
     def load_fcst_table_fq(self) -> str:
         return f"{self.schema}.{self.load_fcst_table}"
+
+    @property
+    def load_fcst_hist_table_fq(self) -> str:
+        return f"{self.schema}.{self.load_fcst_hist_table}"
 
     @property
     def z500_table_fq(self) -> str:
@@ -320,6 +327,9 @@ def load_settings() -> Settings:
         load_history_start=_date("LOAD_HISTORY_START", "2015-01-01"),
         load_refresh_days=_int("LOAD_REFRESH_DAYS", 45),
         load_normal_ahead_days=_int("LOAD_NORMAL_AHEAD_DAYS", 20),
+        load_fcst_hist_table=os.environ.get("LOAD_FCST_HIST_TABLE", "power_load_fcst_hist"),
+        load_fcst_hist_backfill_days=_int("LOAD_FCST_HIST_BACKFILL_DAYS", 90),
+        load_fcst_hist_keep_days=_int("LOAD_FCST_HIST_KEEP_DAYS", 400),
     )
 
 

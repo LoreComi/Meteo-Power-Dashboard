@@ -11,6 +11,11 @@ Two views on one question, "what does temperature do to electricity load":
                            temperature forecast: how much load the coming week gains or
                            loses if it comes in one degree colder or warmer than forecast,
                            per country and per day, with the members' own range.
+  Load forecast            the load forecast itself, the provider's and the own curve's
+                           run on the same temperature forecast: the latest issue in front
+                           of the actual, and how the past issues did — bias, MAE and
+                           skill against the normal per lead day, side by side, how much
+                           of the error the temperature forecast explains, every country.
 
 The curves are the Gas Demand section's hinge curves (heating branch, cooling branch,
 thermal inertia, recency weights) refitted on load, plus a seasonal term — see
@@ -18,9 +23,9 @@ _power_demand_model.py. The sensitivity is read off the fitted curve, not off th
 forecast's members; _config.py (POWER DEMAND) says why, and the member-implied figure
 stays in the grid as a cross-check.
 
-Data: {SBX_SCHEMA}.power_load_daily (history) and power_load_fcst (the latest
-temperature / load forecast per model), both written by Power_dashboard/pipeline
-(eq_load.py, `run_daily.py --only load`).
+Data: {SBX_SCHEMA}.power_load_daily (history), power_load_fcst (the latest
+temperature / load forecast per model) and power_load_fcst_hist (every issue, for the
+scores), all written by Power_dashboard/pipeline (eq_load.py, `run_daily.py --only load`).
 """
 from __future__ import annotations
 
@@ -35,15 +40,21 @@ from _config import (
     AREAS, MONTH_NAMES, area_label, POWER_LOAD_TABLE, POWER_LOAD_FCST_TABLE, POWER_DEFAULT_AREA, POWER_DEFAULT_AREAS,
     POWER_FCST_MODELS, POWER_DEFAULT_MONTHS, POWER_RECENT_DAYS, POWER_SEED_DAYS, POWER_SHIFT_STEPS_C,
     POWER_SHIFT_DEFAULT_C, POWER_SLOPE_REF_TEMPS_C, POWER_FLAT_PCT_PER_C, POWER_MEMBER_MIN_R2, POWER_PARTIAL_DAYS,
+    POWER_LOAD_FCST_HIST_TABLE, POWER_SKILL_WINDOWS_D, POWER_SKILL_DEFAULT_D, POWER_SKILL_LEADS, POWER_SKILL_DEFAULT_LEAD,
+    POWER_SKILL_MIN_DAYS, POWER_FCST_PAST_DAYS, POWER_OWN_BIAS_HALFLIFE_D, POWER_OWN_BIAS_DAYS, POWER_OWN_BIAS_WEIGHT,
 )
 from _charts import (
     make_load_scatter, make_load_slope_heatmap, make_sensitivity_bars, make_sensitivity_days, make_response_curve,
-    power_group_colours,
+    power_group_colours, make_load_forecast_chart, make_skill_by_lead, make_daily_error_chart, POWER_MODEL_COLORS,
+    POWER_OWN_COLOR,
 )
-from _data import load_power_areas, load_power_load, load_power_fcst, data_version, prefetch, VERSIONED_TTL
+from _data import (
+    load_power_areas, load_power_load, load_power_fcst, load_power_recent, load_power_fcst_hist, data_version, prefetch,
+    VERSIONED_TTL,
+)
 from _ui import info_tip, kpi_card, kpi_row, status_banner, view_switch
 
-VIEWS = ["Load vs temperature", "Temperature sensitivity"]
+VIEWS = ["Load vs temperature", "Temperature sensitivity", "Load forecast"]
 WINDOWS = ["Rest of the week", "Next week", "Week + 2"]
 DEFAULT_WINDOW = "Next week"
 FCST_STALE_HOURS = 36
@@ -492,6 +503,362 @@ def _render_sensitivity(areas: list[str]) -> None:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# VIEW 3 — LOAD FORECAST
+# ══════════════════════════════════════════════════════════════════════════════
+
+OWN_COLUMNS = ["area", "reference_date", "day", "own_raw", "own_bc"]
+
+
+@st.cache_data(ttl=VERSIONED_TTL, max_entries=128, show_spinner=False)
+def _own_issues(area: str, tag: str, since: str, load_version: str, hist_version: str) -> pd.DataFrame:
+    """The own curve run on every archived issue of `tag` with target days from `since`
+    on, for one country: area, reference_date, day, own_raw and own_bc (MW: as fitted,
+    and with its recent-bias correction as of the issue day). The curve's shape is the
+    country's full curve; its coefficients and level are refitted on the days before
+    `since`, so no scored day is in the fit. Empty without a curve."""
+    empty = pd.DataFrame(columns=OWN_COLUMNS)
+    full = _curve(area, load_version)
+    if full is None:
+        return empty
+    hist = load_power_load(area)
+    as_of = pdm.refit_before(full, hist, since)
+    f = load_power_fcst_hist(tag, since)
+    f = f[f["area"] == area] if not f.empty else f
+    if as_of is None or f.empty:
+        return empty
+    out = pdm.forecast_issues(as_of, f, hist.set_index("day")["temp"]).rename(columns={"own": "own_raw"})
+    issued = out["reference_date"].dt.normalize()
+    bias = pdm.recent_bias(as_of, hist, issued.unique(), POWER_OWN_BIAS_HALFLIFE_D, POWER_OWN_BIAS_DAYS)
+    out["own_bc"] = out["own_raw"] + POWER_OWN_BIAS_WEIGHT * issued.map(bias).fillna(0.0).to_numpy()
+    return out.assign(area=area)[OWN_COLUMNS]
+
+
+def own_issues(areas: list[str], tag: str, since: pd.Timestamp) -> pd.DataFrame:
+    """_own_issues for several countries (fitted in parallel the first time, then cached)."""
+    lv, hv, iso = data_version(POWER_LOAD_TABLE), data_version(POWER_LOAD_FCST_HIST_TABLE), f"{since:%Y-%m-%d}"
+    prefetch(*[partial(_own_issues, a, tag, iso, lv, hv) for a in areas])
+    parts = [p for p in (_own_issues(a, tag, iso, lv, hv) for a in areas) if not p.empty]
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=OWN_COLUMNS)
+
+
+def scored_pairs(fc: pd.DataFrame, act: pd.DataFrame, own: pd.DataFrame, hour: int, d0: pd.Timestamp,
+                 d1: pd.Timestamp) -> pd.DataFrame:
+    """The archived forecasts of the `hour`z issues for the days d0…d1 that have a
+    published actual, one row per issue and day: the provider's forecast (load, temp),
+    the own curve's (own = the one shown, own_raw / own_bc = without / with its bias
+    correction), the actual (actual, temp_act), the normal and the errors, forecast
+    minus actual."""
+    if fc.empty or act.empty:
+        return pd.DataFrame()
+    f = fc[(fc["reference_date"].dt.hour == hour) & fc["day"].between(d0, d1)]
+    f = (f.merge(own, on=["area", "reference_date", "day"], how="left") if not own.empty
+         else f.assign(own=np.nan, own_raw=np.nan, own_bc=np.nan))
+    a = act[act["load_source"] == "actual"].dropna(subset=["load"])
+    m = f.merge(a[["area", "day", "load", "temp", "load_normal"]].rename(columns={"load": "actual", "temp": "temp_act"}),
+                on=["area", "day"]).dropna(subset=["load", "own"], how="all")
+    for c in ("own", "own_raw", "own_bc"):
+        m[c] = pd.to_numeric(m[c])
+    m["err"], m["err_own"] = m["load"] - m["actual"], m["own"] - m["actual"]
+    m["err_normal"] = m["load_normal"] - m["actual"]
+    m["temp_err"] = m["temp"] - m["temp_act"]
+    return m
+
+
+def score(m: pd.DataFrame, col: str = "load") -> dict | None:
+    """Bias and MAE (MW and % of the actual) of the forecast in `col` ('load' = the
+    provider's, 'own' = the own curve's), its skill against the normal on the same days,
+    and the temperature forecast's own bias. None when there are no pairs."""
+    m = m.dropna(subset=[col]) if not m.empty else m
+    if m.empty:
+        return None
+    err = m[col] - m["actual"]
+    act = float(m["actual"].mean())
+    err_n = m["load_normal"] - m["actual"]
+    ok = err_n.notna()
+    mae_n = float(err_n[ok].abs().mean()) if ok.any() else np.nan
+    bias, mae = float(err.mean()), float(err.abs().mean())
+    daily = err.groupby(m["day"]).mean()
+    return {"n": int(len(daily)), "actual": act, "bias": bias, "bias_pct": bias / act * 100, "mae": mae,
+            "mae_pct": mae / act * 100, "mae_normal": mae_n,
+            "skill": 1 - float(err[ok].abs().mean()) / mae_n if mae_n > 0 else np.nan,
+            "temp_bias": float(m["temp_err"].mean()), "temp_mae": float(m["temp_err"].abs().mean()),
+            "over": int((daily > 0).sum())}
+
+
+def by_lead(m: pd.DataFrame, col: str = "load") -> pd.DataFrame:
+    """score() per lead day: lead_day, n, bias, mae, bias_pct, mae_pct, skill, …"""
+    if m.empty:
+        return pd.DataFrame()
+    recs = [{"lead_day": int(k), **sc} for k, g in m.groupby("lead_day") if (sc := score(g, col))]
+    return pd.DataFrame(recs)
+
+
+def _skill_cell(v: float) -> str:
+    if v is None or np.isnan(v):
+        return '<span class="mc-muted">n/a</span>'
+    cls = "mc-pos" if v >= 0.05 else ("mc-neg" if v < 0 else "mc-zero")
+    return f'<span class="{cls}">{v:.2f}</span>'
+
+
+def _skill_table(rows: dict[str, tuple[dict | None, dict | None]], model: str, hour: int, own_label: str) -> str:
+    """Countries down; the provider's and the own curve's scores side by side (bias, MAE,
+    skill), the temperature forecast's bias they share, and which erred less."""
+    head1 = ("<tr><th></th>"
+             f'<th colspan="3" style="text-align:center; border-bottom:2px solid {POWER_MODEL_COLORS.get(model, "")};">'
+             f'Provider · {model} <span class="mc-muted">{hour:02d}z issues</span></th>'
+             f'<th colspan="3" style="text-align:center; border-bottom:2px solid {POWER_OWN_COLOR};">{own_label} · same '
+             "temperature</th><th></th><th></th></tr>")
+    head2 = ("<tr><th>Country</th>" + "<th>Bias</th><th>MAE</th><th>Skill</th>" * 2
+             + "<th>Temp bias</th><th>Lower MAE</th></tr>")
+    body = ""
+    for area, (pv, own) in rows.items():
+        body += f'<tr><td class="mc-region">{area_label(area)}</td>'
+        for sc in (pv, own):
+            if not sc:
+                body += '<td colspan="3" class="mc-muted">n/a</td>'
+                continue
+            body += (f'<td>{sc["bias"]:+,.0f} MW <span class="mc-muted">({sc["bias_pct"]:+.1f} %)</span></td>'
+                     f'<td>{sc["mae"]:,.0f} MW <span class="mc-muted">({sc["mae_pct"]:.1f} %)</span></td>'
+                     f'<td>{_skill_cell(sc["skill"])}</td>')
+        ref = pv or own
+        body += f'<td>{ref["temp_bias"]:+.1f} °C</td>' if ref else "<td></td>"
+        if pv and own:
+            better = "own curve" if own["mae"] < pv["mae"] else "provider"
+            body += f'<td><span class="{"mc-pos" if better == "own curve" else "mc-zero"}">{better}</span></td>'
+        else:
+            body += '<td class="mc-muted">–</td>'
+        body += "</tr>"
+    return f'<div class="mc-block"><table class="mc-table">{head1}{head2}{body}</table></div>'
+
+
+def _not_archived(e: Exception) -> bool:
+    msg = str(e).upper()
+    return "TABLE_OR_VIEW_NOT_FOUND" in msg or "CANNOT BE FOUND" in msg
+
+
+def _render_load_forecast(areas: list[str]) -> None:
+    labels = list(POWER_FCST_MODELS)
+    c1, c2, c3, c4, c5 = st.columns([1.5, 1.4, 1.2, 1.1, 1.0])
+    with c1:
+        model = st.radio("Forecast", labels, horizontal=True, key="pw_fs_model",
+                         help="The weather model whose temperature drives both load forecasts: the provider's own "
+                              "load forecast on it, and the own curve run on the same temperature forecast.")
+    with c2:
+        area = st.selectbox("Country", areas, index=areas.index(POWER_DEFAULT_AREA) if POWER_DEFAULT_AREA in areas else 0,
+                            format_func=area_label, key="pw_fs_area")
+    with c3:
+        days = st.selectbox("Scored over", POWER_SKILL_WINDOWS_D, index=POWER_SKILL_WINDOWS_D.index(POWER_SKILL_DEFAULT_D),
+                            format_func=lambda d: f"last {d} days", key="pw_fs_days")
+    with c4:
+        leads = list(POWER_SKILL_LEADS)
+        lead = st.selectbox("Lead", leads, index=leads.index(POWER_SKILL_DEFAULT_LEAD), key="pw_fs_lead",
+                            help="Days between the issue and the forecast day: D+1 = the issue's next day.")
+    today = pd.Timestamp.today().normalize()
+    d1 = today - pd.Timedelta(days=1)
+    d0 = d1 - pd.Timedelta(days=int(days) - 1)
+    since = min(d0, today - pd.Timedelta(days=POWER_FCST_PAST_DAYS))
+    try:
+        prefetch(*[partial(load_power_fcst_hist, POWER_FCST_MODELS[m], d0) for m in labels],
+                 partial(load_power_recent, since), load_power_fcst)
+        hist = {m: load_power_fcst_hist(POWER_FCST_MODELS[m], d0) for m in labels}
+        act = load_power_recent(since)
+        fc_all = load_power_fcst()
+    except Exception as e:
+        if _not_archived(e):
+            status_banner(f"No archived forecasts yet — {POWER_LOAD_FCST_HIST_TABLE} is started by the pipeline's load "
+                          "step (run_daily.py --only load), which reads the last 90 days of issues on its first run.",
+                          "warning")
+        else:
+            st.error(f"Cannot read the load forecasts: {e}")
+        return
+    if all(h.empty for h in hist.values()):
+        status_banner(f"No archived forecasts for the last {days} days in {POWER_LOAD_FCST_HIST_TABLE}.", "warning")
+        return
+    hours_of = {m: sorted(int(h) for h in hist[m]["reference_date"].dt.hour.unique()) for m in labels if not hist[m].empty}
+    with c5:
+        opts = hours_of.get(model) or [0]
+        hour = st.selectbox("Issue", opts, index=opts.index(0) if 0 in opts else 0, format_func=lambda h: f"{h:02d}z",
+                            key=f"pw_fs_hour_{model}", help="Which run of the day is scored (the morning's is 00z).")
+    # the other model on the same run when it has one, else its 00z
+    hours = {m: (hour if hour in hours_of.get(m, []) else (0 if 0 in hours_of.get(m, []) else None)) for m in labels}
+    bc = st.checkbox("Own curve with its recent-bias correction", value=True, key="pw_fs_bc",
+                     help=f"Takes {POWER_OWN_BIAS_WEIGHT:.0%} of the own curve's error over the {POWER_OWN_BIAS_DAYS} days "
+                          f"before the issue ({POWER_OWN_BIAS_HALFLIFE_D:g}-day half-life) off its forecast: the curve's level "
+                          "is anchored on a year and misses a recent level shift. Off: the curve as fitted. Either way the "
+                          "other one stays in the lead-day chart (dotted).")
+    ocol, own_label = ("own_bc", "Own curve, bias-corrected") if bc else ("own_raw", "Own curve")
+    lo, hi = POWER_SKILL_LEADS[lead]
+    lv = data_version(POWER_LOAD_TABLE)
+
+    # the own curve on the same issues, every country with an archive (once per data refresh)
+    own = {}
+    with st.spinner("Running the own curves on the archived forecasts…"):
+        for m in labels:
+            try:
+                own[m] = own_issues([a for a in areas if a in set(hist[m]["area"])], POWER_FCST_MODELS[m], d0) \
+                    if not hist[m].empty else pd.DataFrame()
+            except Exception as e:
+                st.warning(f"The own curve's {m} forecasts could not be computed: {e}")
+                own[m] = pd.DataFrame()
+    pairs = {m: scored_pairs(hist[m], act, own[m].assign(own=own[m][ocol]) if not own[m].empty else own[m], hours[m], d0, d1)
+             if hours[m] is not None else pd.DataFrame() for m in labels}
+
+    mine = pairs[model]
+    mine = mine[mine["area"] == area] if not mine.empty else mine
+    sel = mine[mine["lead_day"].between(lo, hi)] if not mine.empty else mine
+    pv, ow = score(sel, "load"), score(sel, "own")
+
+    # the latest issue for this country: the provider's forecast, and today's curve on its temperature
+    fc = fc_all[(fc_all["model"] == POWER_FCST_MODELS[model]) & (fc_all["area"] == area)] if not fc_all.empty else fc_all
+    issue = fc["reference_date"].max() if not fc.empty else None
+    fc = fc[fc["reference_date"] == issue] if issue is not None else fc
+    try:
+        curve = _curve(area, lv)
+    except Exception:
+        curve = None
+    own_latest = None
+    if curve is not None and not fc.empty:
+        hist_a = load_power_load(area)
+        own_latest = pdm.forecast_issues(curve, fc, hist_a.set_index("day")["temp"])
+        if bc:
+            b = pdm.recent_bias(curve, hist_a, [issue.normalize()], POWER_OWN_BIAS_HALFLIFE_D, POWER_OWN_BIAS_DAYS)
+            own_latest["own"] = own_latest["own"] + POWER_OWN_BIAS_WEIGHT * float(b.iloc[0])
+    a_area = act[act["area"] == area]
+    normal = a_area.set_index("day")["load_normal"]
+
+    def nxt7(frame, col):
+        if frame is None or frame.empty or issue is None:
+            return np.nan, np.nan
+        w = frame[(frame["day"] > issue.normalize()) & (frame["day"] <= issue.normalize() + pd.Timedelta(days=7))]
+        w = w.dropna(subset=[col])
+        if w.empty:
+            return np.nan, np.nan
+        mean = float(w[col].mean())
+        return mean, mean - float(normal.reindex(w["day"]).mean())
+
+    def own_line(key, fmt):
+        return f'<div class="kpi-rank">own curve {fmt.format(ow[key])}</div>' if ow and not np.isnan(ow[key]) else ""
+
+    cards = []
+    p_mean, p_vs = nxt7(fc, "load")
+    o_mean, o_vs = nxt7(own_latest, "own")
+    if not np.isnan(p_mean) or not np.isnan(o_mean):
+        head = p_mean if not np.isnan(p_mean) else o_mean
+        vs = p_vs if not np.isnan(p_mean) else o_vs
+        cards.append(kpi_card(f"Next 7 days · {model} {issue:%a %d %H}z", f"{head / 1000:,.1f} GW", "kpi-card-neutral",
+                              f'<div class="kpi-delta">{vs / 1000:+,.2f} GW vs normal ({vs / head * 100:+.1f} %)</div>'
+                              if not np.isnan(vs) else "",
+                              f'<div class="kpi-rank">own curve {o_mean / 1000:,.1f} GW</div>'
+                              if not np.isnan(p_mean) and not np.isnan(o_mean) else ""))
+    if pv:
+        cards.append(kpi_card(f"Bias · {lead}", f"{pv['bias']:+,.0f} MW", "kpi-card-warm" if pv["bias"] > 0 else "kpi-card-cool",
+                              f'<div class="kpi-delta">{pv["bias_pct"]:+.1f} % · too high on {pv["over"]} of {pv["n"]} days</div>',
+                              own_line("bias", "{:+,.0f} MW") if not ow else
+                              f'<div class="kpi-rank">own curve {ow["bias"]:+,.0f} MW ({ow["bias_pct"]:+.1f} %)</div>'))
+        cards.append(kpi_card(f"Mean abs. error · {lead}", f"{pv['mae']:,.0f} MW", "kpi-card-neutral",
+                              f'<div class="kpi-delta">{pv["mae_pct"]:.1f} % of load · the normal {pv["mae_normal"]:,.0f} MW</div>'
+                              if not np.isnan(pv["mae_normal"]) else f'<div class="kpi-delta">{pv["mae_pct"]:.1f} % of load</div>',
+                              "" if not ow else
+                              f'<div class="kpi-rank">own curve {ow["mae"]:,.0f} MW ({ow["mae_pct"]:.1f} %)</div>'))
+        if not np.isnan(pv["skill"]):
+            cards.append(kpi_card(f"Skill vs normal · {lead}", f"{pv['skill']:.2f}",
+                                  "kpi-card-good" if pv["skill"] >= 0.05 else ("kpi-card-critical" if pv["skill"] < 0 else "kpi-card-warning"),
+                                  f'<div class="kpi-delta">{abs(pv["skill"]) * 100:.0f} % {"less" if pv["skill"] >= 0 else "more"} '
+                                  "error than the normal</div>", own_line("skill", "{:.2f}")))
+    # how much of the load error the temperature forecast's error accounts for: that
+    # error × the country's MW per °C at the actual temperature (the day's own, so ≈)
+    if not sel.empty:
+        sel = sel.assign(err_temp=curve.slope(sel["temp_act"].to_numpy()) * sel["temp_err"].to_numpy()
+                         if curve is not None else np.nan)
+    ref = pv or ow
+    if ref:
+        from_t = float(sel["err_temp"].mean()) if curve is not None else np.nan
+        cards.append(kpi_card(f"Temperature bias · {lead}", f"{ref['temp_bias']:+.1f} °C",
+                              "kpi-card-warm" if ref["temp_bias"] > 0 else "kpi-card-cool",
+                              f'<div class="kpi-delta">≈ {from_t:+,.0f} MW of load from it</div>' if not np.isnan(from_t) else "",
+                              f'<div class="kpi-rank">mean abs. error {ref["temp_mae"]:.1f} °C</div>'))
+    kpi_row(cards)
+    if not ref:
+        status_banner(f"No {lead} forecast of {area_label(area)} with a published actual in the last {days} days "
+                      f"({model}, {hours[model] or 0:02d}z issues).", "warning")
+
+    if issue is not None:
+        span = a_area[a_area["day"] >= min(d0, today - pd.Timedelta(days=POWER_FCST_PAST_DAYS))]
+        span = span[span["day"] <= fc["day"].max()] if not fc.empty else span
+        past = sel.groupby("day", as_index=False)[["load", "own"]].mean() if not sel.empty else None
+        # the provider's latest issue minus the mean error of its lead day, where that lead has enough scored days
+        corrected = None
+        lead_bias = mine.dropna(subset=["err"]).groupby("lead_day")["err"].agg(["mean", "count"]) if not mine.empty else pd.DataFrame()
+        if not lead_bias.empty:
+            ok = lead_bias[lead_bias["count"] >= POWER_SKILL_MIN_DAYS]["mean"]
+            corrected = fc.assign(load=fc["load"] - fc["lead_day"].map(ok)).dropna(subset=["load"])
+        st.plotly_chart(make_load_forecast_chart(span, fc.dropna(subset=["load"]), own_latest, past, corrected, issue, model,
+                                                 f"{lead} ({hours[model] or 0:02d}z)",
+                                                 f"{area_label(area)} — load forecasts and actual"),
+                        use_container_width=True)
+    else:
+        status_banner(f"No {model} forecast for {area_label(area)} in the latest issue.", "warning")
+
+    left, right = st.columns(2)
+    with left:
+        here = {m: pairs[m][pairs[m]["area"] == area] if not pairs[m].empty else pd.DataFrame() for m in labels}
+        other = "own_raw" if bc else "own_bc"
+        lines = [(f"Provider · {model}", POWER_MODEL_COLORS.get(model, ""), "solid", by_lead(here[model], "load")),
+                 (f"{own_label} · {model} temperature", POWER_OWN_COLOR, "solid", by_lead(here[model], "own")),
+                 ("Own curve, " + ("uncorrected" if bc else "bias-corrected"), POWER_OWN_COLOR, "dot",
+                  by_lead(here[model], other))]
+        lines += [(f"Provider · {m}", POWER_MODEL_COLORS.get(m, ""), "dot", by_lead(here[m], "load")) for m in labels if m != model]
+        if any(not d.empty for *_, d in lines):
+            st.plotly_chart(make_skill_by_lead(lines, f"{area_label(area)} — error by lead day, last {days} days"),
+                            use_container_width=True)
+    with right:
+        if not sel.empty:
+            daily = sel.groupby("day", as_index=False)[["err", "err_own", "temp_err", "err_temp"]].mean()
+            st.plotly_chart(make_daily_error_chart(daily, model, f"{area_label(area)} — {lead} error day by day"),
+                            use_container_width=True)
+
+    st.markdown(f"###### Every country · {model} · {lead} · last {days} days")
+    rows = {}
+    pm = pairs[model]
+    for a in areas:
+        g = pm[(pm["area"] == a) & pm["lead_day"].between(lo, hi)] if not pm.empty else pm
+        pair = (score(g, "load"), score(g, "own")) if not g.empty else (None, None)
+        if any(pair):
+            rows[a] = pair
+    if rows:
+        st.markdown(_skill_table(rows, model, hours[model] or 0, own_label), unsafe_allow_html=True)
+    info_tip("Two load forecasts on the same temperature forecast, scored against the published actual load on the "
+             "issues of the chosen run whose forecast day falls in the window. Provider = the provider's own load "
+             "forecast (ensemble mean). Own curve = this section's fitted curve for the country (the one the "
+             "Temperature sensitivity view reads) run on the issue's temperature forecast, behind the actual "
+             "temperature before the issue. For the scores the curve keeps its shape but its coefficients and level "
+             "are refitted on the days before the window only, so it is never scored on a day it was fitted on; the "
+             "latest forecast line uses today's curve. Lead D+n = n days after the issue day. Bias = the mean of "
+             "forecast minus actual: positive = too high. MAE = the mean size of the error. Skill = 1 − MAE / MAE of "
+             "the normal on the same days: 0 = no better than the normal, 1 = perfect, below 0 = worse. Temperature "
+             "bias = the temperature forecast minus the actual consumption-weighted temperature (both load forecasts "
+             "share it); '≈ MW of load from it' multiplies each day's temperature error by the country's MW per °C "
+             "at that day's temperature — the part of the error the weather forecast accounts for, the rest is the "
+             "load model. Countries with too short a load history have no curve (n/a). Bias correction (the "
+             f"checkbox): {POWER_OWN_BIAS_WEIGHT:.0%} of the own curve's error over the {POWER_OWN_BIAS_DAYS} days before "
+             f"the issue, weighted with a {POWER_OWN_BIAS_HALFLIFE_D:g}-day half-life, is taken off — the curve's level "
+             "is anchored on a year; chosen on a 90-day backtest over 15 countries (about 15 % less error at D+0–1, "
+             "5 % at D+6–14), not on this window. 'Provider minus its recent "
+             f"bias' (off by default, click the legend) takes each lead day's mean error over the window off the "
+             f"provider's latest issue, where that lead has at least {POWER_SKILL_MIN_DAYS} scored days.")
+
+    if not mine.empty:
+        out = mine.drop(columns=["area"]).rename(columns={
+            "load": "provider_fcst_mw", "own": "own_curve_shown_mw", "own_raw": "own_curve_fcst_mw",
+            "own_bc": "own_curve_bias_corrected_mw", "temp": "temp_fcst_c", "actual": "load_actual_mw",
+            "temp_act": "temp_actual_c", "load_normal": "load_normal_mw", "err": "provider_error_mw",
+            "err_own": "own_curve_shown_error_mw", "err_normal": "normal_error_mw", "temp_err": "temp_error_c"})
+        st.download_button("Download the scored forecasts (CSV)", out.to_csv(index=False).encode(),
+                           f"power_load_fcst_scores_{area}_{POWER_FCST_MODELS[model]}_{d0:%Y%m%d}_{d1:%Y%m%d}.csv",
+                           "text/csv", key="pw_fs_dl")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # SECTION
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -512,8 +879,10 @@ def render_power_demand():
         status_banner(f"The load history ends on {last:%a %d %b %Y} — the feed (run_daily.py --only load) has not "
                       "run since.", "warning")
 
-    view = view_switch("View", VIEWS, "pw_view", {VIEWS[0]: ("pw_ex_",), VIEWS[1]: ("pw_se_",)})
+    view = view_switch("View", VIEWS, "pw_view", {VIEWS[0]: ("pw_ex_",), VIEWS[1]: ("pw_se_",), VIEWS[2]: ("pw_fs_",)})
     if view == VIEWS[0]:
         _render_explorer(areas)
-    else:
+    elif view == VIEWS[1]:
         _render_sensitivity(areas)
+    else:
+        _render_load_forecast(areas)
